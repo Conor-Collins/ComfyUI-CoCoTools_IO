@@ -32,6 +32,9 @@ OCIO_CONFIG = "ocio://studio-config-latest"
 #   side (up to 2.5e-4): there the audit's colour-science path also used
 #   colour-science's sRGB matrix (defect C9) and the ITU BT.709 curve, where
 #   this uses OCIO, as for every other pair.
+#   The curve half comes from the same colour-science functions the node
+#   calls, so it does not check the node's ACEScc curve independently; the
+#   published ACEScc value of 0.18 in test_harness.py does.
 # - "Rec.2020": the studio config has no encoded Rec.2020 scene space. The audit
 #   used Linear Rec.2020 with the BT.2020 OETF. Whether the node should use
 #   that OETF or a 2.4 display gamma is open (defect C5).
@@ -56,16 +59,14 @@ COLOURSPACES: dict[str, tuple[str, str | None]] = {
 
 def _curves(name: str):
     """(decode, encode) for a curve in COLOURSPACES, from colour-science."""
-    import colour  # here, so tests that never call this run without colour-science
-    from colour.models.rgb.transfer_functions.itur_bt_2020 import CONSTANTS_BT2020_PRECISE
-
-    models = colour.models
+    models = import_reference("colour").models
+    precise = models.rgb.transfer_functions.itur_bt_2020.CONSTANTS_BT2020_PRECISE
     if name == "ACEScc":
         return models.log_decoding_ACEScc, models.log_encoding_ACEScc
     if name == "BT.2020 OETF":
         return (
-            lambda v: models.oetf_inverse_BT2020(v, constants=CONSTANTS_BT2020_PRECISE),
-            lambda v: models.oetf_BT2020(v, constants=CONSTANTS_BT2020_PRECISE),
+            lambda v: models.oetf_inverse_BT2020(v, constants=precise),
+            lambda v: models.oetf_BT2020(v, constants=precise),
         )
     raise KeyError(name)
 

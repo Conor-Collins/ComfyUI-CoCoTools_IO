@@ -1,4 +1,4 @@
-"""Access to the reference libraries (OpenColorIO, OpenImageIO).
+"""Access to the reference libraries (OpenColorIO, OpenImageIO, colour-science).
 
 A missing reference library skips the test that needs it. With the environment
 variable COCOTOOLS_REQUIRE_REFS set (to anything but "" or "0"), it fails the
@@ -14,7 +14,7 @@ import types
 import pytest
 
 REQUIRE_REFS_ENV = "COCOTOOLS_REQUIRE_REFS"
-REFERENCE_LIBRARIES = ("PyOpenColorIO", "OpenImageIO")
+REFERENCE_LIBRARIES = ("PyOpenColorIO", "OpenImageIO", "colour")
 
 
 def refs_required() -> bool:
@@ -32,7 +32,7 @@ def reference_unavailable(reason: str):
 
 
 def import_reference(name: str) -> types.ModuleType:
-    """Import a reference library, e.g. ``"PyOpenColorIO"`` or ``"OpenImageIO"``."""
+    """Import a reference library: ``"PyOpenColorIO"``, ``"OpenImageIO"`` or ``"colour"`` (colour-science)."""
     try:
         return importlib.import_module(name)
     except ImportError as exc:

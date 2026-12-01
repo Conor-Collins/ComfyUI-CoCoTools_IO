@@ -39,10 +39,11 @@ Everything below is importable from ``harness``:
   ``LOSSLESS_COMPRESSIONS`` list what OpenEXR writes.
 - ``assert_bit_exact(actual, expected)`` compares float32 bits and says where
   they differ.
-- ``import_reference("PyOpenColorIO")`` (or ``"OpenImageIO"``) from inside a
-  test or fixture: it skips when the library is missing, and fails instead when
-  COCOTOOLS_REQUIRE_REFS is set. Use it rather than ``pytest.importorskip`` for
-  reference libraries, so the gate cannot pass by skipping.
+- ``import_reference("PyOpenColorIO")`` (or ``"OpenImageIO"``, or ``"colour"``
+  for colour-science) from inside a test or fixture: it skips when the library
+  is missing, and fails instead when COCOTOOLS_REQUIRE_REFS is set. Use it
+  rather than ``pytest.importorskip`` for reference libraries, so the gate
+  cannot pass by skipping.
 
 The ComfyUI stand-ins (harness/comfy.py) are ``folder_paths`` (temp and output
 directories in a temporary directory), ``server`` and ``comfy_api.latest.io``.
@@ -51,8 +52,21 @@ the names it uses. Saver tests should pass an absolute ``file_path`` such as
 ``str(tmp_path)``.
 
 Rules: write fixtures at test time, never commit binary fixtures. Pin only
-behaviour the T21 audit measured as correct, or that your ticket fixes; the
-test_verified_*.py files pin the audit's "verified correct" list.
+behaviour the T21 audit measured as correct, or that your ticket fixes.
+
+What the test_verified_*.py files pin from the audit's "verified correct" list:
+
+- Colorspace: the 64 pairs marked ok, against OCIO on in-range values.
+- LoadExr, half and float RGBA with NaN, +-Inf, -0.0, +-65504 and denormals:
+  bit for bit what was written, for every lossless compression and a 16x16
+  tiled file; bit for bit what OpenImageIO reads, for the lossy compressions;
+  RGB and alpha picked by channel name whatever order the file was written in.
+- Saver EXR: float32 bit for bit at the default settings; with
+  ``bit_depth="16"``, exactly ``np.float16`` rounding for inputs within +-65504.
+
+Not pinned: tiled+MIP, decreasingY and pixel-aspect files, and TIFF alpha
+tagging. Orientation has no test of its own; the bit-exact loads above would
+catch a flipped increasingY scanline or tiled file, since every pixel differs.
 """
 
 from __future__ import annotations

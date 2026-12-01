@@ -18,7 +18,8 @@ from harness import colours, import_pack, reference_convert
 # relative error of a pixel is divided by its largest reference channel (at
 # least 1e-4).
 ABS_TOL, REL_TOL = 1e-4, 5e-4
-# Pairs with encoded Rec.709 on either side get the audit's Rec.709 allowance.
+# Pairs with encoded Rec.709 on either side get the audit's Rec.709 allowance,
+# except the two with Raw, which convert nothing.
 # OCIO's "Camera Rec.709" makes the BT.709 OETF continuous: its linear toe has
 # slope 4.5125 below L = 0.01795, where the ITU curve (which the node follows)
 # has 4.5 below L = 0.018. So reference and spec differ by up to 2.5e-4, or
@@ -80,7 +81,7 @@ VERIFIED_PAIRS = [
 
 
 def _tolerances(src: str, dst: str) -> tuple[float, float]:
-    if "Rec.709" in (src, dst):
+    if "Rec.709" in (src, dst) and "Raw" not in (src, dst):  # with Raw it is an identity
         return REC709_ABS_TOL, REC709_REL_TOL
     return ABS_TOL, REL_TOL
 
