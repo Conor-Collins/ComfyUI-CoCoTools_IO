@@ -171,6 +171,20 @@ class SaverNode:
 
         return img_np
 
+    @staticmethod
+    def quantize(img: np.ndarray, bit_depth: int) -> np.ndarray:
+        """Convert [0, 1] floats to 8- or 16-bit codes, rounding each to the nearest code.
+
+        The scaling runs in float64, where float32 times 255 or 65535 is exact, so
+        every value goes to the code nearest its exact value. Ties round half to
+        even (numpy.rint); for float32 input the only exact tie is 0.5. Values are
+        clipped to [0, 1] and NaN is stored as 0, as before.
+        """
+        dtype = np.uint16 if bit_depth == 16 else np.uint8
+        max_code = np.iinfo(dtype).max
+        values = np.clip(np.nan_to_num(img.astype(np.float64), nan=0.0), 0.0, 1.0)
+        return np.rint(values * max_code).astype(dtype)
+
     def save_exr(self, img: np.ndarray, path: str, bit_depth: int, compression: str) -> None:
         """Save EXR with proper float handling"""
         # Keep data as float32; OIIO handles half-float conversion internally
@@ -189,23 +203,21 @@ class SaverNode:
         spec.attribute("Software", "COCO Tools")
 
         buf = oiio.ImageBuf(spec)
-        buf.set_pixels(oiio.ROI(), data)
+        if not buf.set_pixels(oiio.ROI(), data):
+            raise RuntimeError(f"Failed to write EXR {path}: {buf.geterror() or oiio.geterror()}")
 
         if not buf.write(path):
-            raise RuntimeError(f"Failed to write EXR: {oiio.geterror()}")
+            raise RuntimeError(f"Failed to write EXR {path}: {buf.geterror() or oiio.geterror()}")
 
     def save_png(self, img: np.ndarray, path: str, bit_depth: int) -> None:
         """Save PNG with proper bit depth handling"""
         # Convert to appropriate type based on bit depth
-        if bit_depth == 8:
-            data = (img * 255).astype(np.uint8)
-            pixel_type = oiio.UINT8
-        elif bit_depth == 16:
-            data = (img * 65535).astype(np.uint16)
+        if bit_depth == 16:
+            data = self.quantize(img, 16)
             pixel_type = oiio.UINT16
         else:
-            # Fallback to 8-bit for unsupported depths
-            data = (img * 255).astype(np.uint8)
+            # 8-bit, and the fallback for unsupported depths
+            data = self.quantize(img, 8)
             pixel_type = oiio.UINT8
 
         data = np.ascontiguousarray(data)
@@ -214,17 +226,22 @@ class SaverNode:
         spec = oiio.ImageSpec(data.shape[1], data.shape[0], channels, pixel_type)
         spec.attribute("compression", "zip")
         spec.attribute("png:compressionLevel", 9)
+        # Store colour and alpha as given. PNG alpha is unassociated (straight);
+        # without this OpenImageIO treats the buffer as premultiplied and divides
+        # colour by alpha on write.
+        spec.attribute("oiio:UnassociatedAlpha", 1)
 
         buf = oiio.ImageBuf(spec)
-        buf.set_pixels(oiio.ROI(), data)
+        if not buf.set_pixels(oiio.ROI(), data):
+            raise RuntimeError(f"Failed to write PNG {path}: {buf.geterror() or oiio.geterror()}")
 
         if not buf.write(path):
-            raise RuntimeError(f"Failed to write PNG: {oiio.geterror()}")
+            raise RuntimeError(f"Failed to write PNG {path}: {buf.geterror() or oiio.geterror()}")
 
     def save_opencv_format(self, img: np.ndarray, path: str, quality: int = 95) -> None:
         """Save JPEG/WebP using OpenCV"""
         # Convert to 8-bit BGR
-        data = (img * 255).astype(np.uint8)
+        data = self.quantize(img, 8)
 
         # Convert RGB to BGR only for 3+ channel images
         if data.shape[-1] >= 3:
@@ -232,23 +249,35 @@ class SaverNode:
 
         # Save with quality setting
         if path.endswith(('.jpg', '.jpeg')):
-            cv.imwrite(path, data, [cv.IMWRITE_JPEG_QUALITY, quality])
+            params = [cv.IMWRITE_JPEG_QUALITY, quality]
         else:  # webp
-            cv.imwrite(path, data, [cv.IMWRITE_WEBP_QUALITY, quality])
+            params = [cv.IMWRITE_WEBP_QUALITY, quality]
+
+        # imwrite reports most failures, such as an unwritable directory, by
+        # returning False rather than raising
+        try:
+            written = cv.imwrite(path, data, params)
+        except cv.error as e:
+            raise RuntimeError(f"Failed to write {path}: {e}") from e
+        if not written:
+            raise RuntimeError(f"Failed to write {path}: OpenCV could not write the file")
 
     def save_tiff(self, img: np.ndarray, path: str, bit_depth: int) -> None:
         """Save TIFF with proper bit depth"""
         if bit_depth == 8:
-            data = (img * 255).astype(np.uint8)
+            data = self.quantize(img, 8)
         elif bit_depth == 16:
-            data = (img * 65535).astype(np.uint16)
-        else:  # 32
+            data = self.quantize(img, 16)
+        else:  # 32: float32, stored as given
             data = img.astype(np.float32)
 
         # Determine photometric interpretation
         photometric = 'minisblack' if data.shape[-1] == 1 else 'rgb'
 
-        tifffile.imwrite(path, data, photometric=photometric)
+        try:
+            tifffile.imwrite(path, data, photometric=photometric)
+        except Exception as e:
+            raise RuntimeError(f"Failed to write TIFF {path}: {e}") from e
 
     @staticmethod
     def _sequence_filename(filename: str, frame_number: int, marker: str = "") -> str:
@@ -362,9 +391,13 @@ class SaverNode:
             # Track saved files for preview
             saved_files = []
 
+            # prepare_image keeps the full float range only for "exr". A 32-bit
+            # TIFF is float output too, so it is prepared the same way.
+            prepare_as = "exr" if file_type == "tiff" and bit_depth == 32 else file_type
+
             # Process each image - handle single vs sequence mode
             for i, img_tensor in enumerate(images):
-                img_np = self.prepare_image(img_tensor, save_as_grayscale, file_type)
+                img_np = self.prepare_image(img_tensor, save_as_grayscale, prepare_as)
 
                 # Build output path based on mode
                 if is_sequence_mode:
