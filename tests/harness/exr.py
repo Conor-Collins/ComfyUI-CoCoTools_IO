@@ -6,10 +6,15 @@ Write fixtures into pytest's ``tmp_path``; no binary fixture is committed.
 several as a multi-part file. The builders below cover the common cases:
 ``rgba_exr`` (RGBA holding ``special_values``), ``named_layers_exr`` (one part
 with dotted layer names) and ``compression_exrs`` (one file per compression).
+The audit's layouts (multi-part, windows, uint IDs, cryptomatte, sequences, deep)
+are in ``exr_fixtures.py``. ``read_exr`` and ``read_exr_header`` are the reference
+readers.
 """
 
 from __future__ import annotations
 
+import struct
+import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,6 +38,10 @@ LOSSLESS_COMPRESSIONS = {
 
 PIXEL_TYPES = ("half", "float")
 
+# Every EXR channel type, by its OpenImageIO name; "uint" is 32-bit unsigned.
+CHANNEL_TYPES = ("half", "float", "uint")
+UINT32_MAX = 2**32 - 1
+
 # Default fixture size: not a multiple of 16, so 16x16 tiles leave partial tiles.
 WIDTH, HEIGHT = 40, 24
 
@@ -42,6 +51,10 @@ class ExrPart:
     """One part (subimage) of an EXR file.
 
     ``pixels`` is [H, W, C]; ``channels`` names its C channels in that order.
+    ``pixel_type`` is one of CHANNEL_TYPES for every channel, or a sequence of
+    them, one per channel. A ``uint`` channel takes integer values in
+    [0, 2**32 - 1], stored exactly; pass ``pixels`` as float64 or an integer
+    array when they exceed 2**24 (float32 cannot hold them).
     ``origin`` is the data window's (x, y); ``display_window`` is (x, y, w, h)
     and defaults to the data window. ``attributes`` are extra header attributes;
     give a value as ``(type, value)`` to set an OIIO type, e.g.
@@ -50,7 +63,7 @@ class ExrPart:
 
     pixels: np.ndarray
     channels: Sequence[str] = ("R", "G", "B", "A")
-    pixel_type: str = "half"
+    pixel_type: str | Sequence[str] = "half"
     compression: str = "zip"
     tile: tuple[int, int] | None = None
     name: str | None = None
@@ -58,12 +71,57 @@ class ExrPart:
     display_window: tuple[int, int, int, int] | None = None
     attributes: Mapping[str, Any] = field(default_factory=dict)
 
+    @property
+    def channel_types(self) -> tuple[str, ...]:
+        """The pixel type of each channel, in ``channels`` order."""
+        if isinstance(self.pixel_type, str):
+            types = (self.pixel_type,) * len(self.channels)
+        else:
+            types = tuple(self.pixel_type)
+        if len(types) != len(self.channels):
+            raise ValueError(f"{len(types)} pixel types for {len(self.channels)} channels")
+        unknown = sorted(set(types) - set(CHANNEL_TYPES))
+        if unknown:
+            raise ValueError(f"unknown pixel type {unknown}; EXR channels are one of {CHANNEL_TYPES}")
+        return types
+
+    @property
+    def mixes_uint(self) -> bool:
+        """True when uint channels share the part with half or float ones."""
+        return len(set(self.channel_types)) > 1 and "uint" in self.channel_types
+
+
+def _uint_values(values) -> np.ndarray:
+    """``values`` as uint32, after checking each is an integer a uint channel can hold."""
+    values = np.asarray(values)
+    if values.dtype.kind in "iu":
+        valid = (values >= 0) & (values <= UINT32_MAX)
+    else:
+        valid = np.isfinite(values) & (values >= 0) & (values <= UINT32_MAX) & (values == np.round(values))
+    if not valid.all():
+        bad = values[~valid].flat[0]
+        raise ValueError(f"a uint channel holds integers in [0, {UINT32_MAX}], got {bad!r}")
+    return values.astype(np.uint32)
+
+
+def _stored_values(part: ExrPart, channel: int) -> np.ndarray:
+    """What the file stores for one channel: uint32, or float32 rounded to the channel's type."""
+    values, pixel_type = part.pixels[..., channel], part.channel_types[channel]
+    return _uint_values(values) if pixel_type == "uint" else as_pixel_type(values, pixel_type)
+
+
+def _type_desc(oiio, pixel_type: str):
+    return {"half": oiio.HALF, "float": oiio.FLOAT, "uint": oiio.UINT32}[pixel_type]
+
 
 def _spec(oiio, part: ExrPart):
     height, width, nchannels = part.pixels.shape
     if nchannels != len(part.channels):
         raise ValueError(f"{nchannels} channels of pixels but {len(part.channels)} channel names")
-    spec = oiio.ImageSpec(width, height, nchannels, {"half": oiio.HALF, "float": oiio.FLOAT}[part.pixel_type])
+    types = part.channel_types
+    spec = oiio.ImageSpec(width, height, nchannels, _type_desc(oiio, types[0]))
+    if len(set(types)) > 1:
+        spec.channelformats = tuple(_type_desc(oiio, pixel_type) for pixel_type in types)
     spec.channelnames = tuple(part.channels)
     spec.x, spec.y = part.origin
     spec.full_x, spec.full_y, spec.full_width, spec.full_height = part.display_window or (*part.origin, width, height)
@@ -80,13 +138,38 @@ def _spec(oiio, part: ExrPart):
     return spec
 
 
+def _buffer(part: ExrPart) -> np.ndarray:
+    """The pixels as the array handed to OpenImageIO: uint32 for an all-uint part, else float32."""
+    if set(part.channel_types) == {"uint"}:
+        return np.ascontiguousarray(_uint_values(part.pixels))
+    return np.ascontiguousarray(part.pixels, dtype=np.float32)
+
+
 def write_exr(path, *parts: ExrPart) -> Path:
     """Write the parts to ``path`` and check the header came out as asked.
 
     OpenEXR requires every part of a multi-part file to have the same display window.
+
+    A part whose uint channels share it with half or float channels cannot go
+    through OpenImageIO. Its Python writer takes one buffer of one type for the
+    whole part and treats it as normalised for channels of the other kind, so
+    neither buffer type round-trips (measured with OpenImageIO 3.2.3): from a
+    float buffer, uint IDs 7, 16777217 and 4294967295 all come back as
+    4294967295; from a uint32 buffer, the IDs survive but float 0.5 comes back
+    as 0.0 and 2.0 as 2 / 4294967295; and IDs pre-scaled to [0, 1] pass through
+    float32, so 16777217 comes back as 16777218. Such a part is written by
+    ``_write_raw_exr`` instead (single-part, scanline, ``none`` or ``zip``
+    only). Every part holding uint channels is read back with OpenImageIO and
+    checked value for value.
     """
     oiio = import_reference("OpenImageIO")
     path = Path(path)
+    if any(part.mixes_uint for part in parts):
+        if len(parts) > 1:
+            raise ValueError("a part mixing uint with half or float channels can only be written as a single-part file")
+        _write_raw_exr(path, parts[0])
+        _check_written(oiio, path, parts)
+        return path
     specs = [_spec(oiio, part) for part in parts]
     out = oiio.ImageOutput.create(str(path))
     if out is None:
@@ -97,17 +180,136 @@ def write_exr(path, *parts: ExrPart) -> Path:
         for index, part in enumerate(parts):
             if index and not out.open(str(path), specs[index], "AppendSubimage"):
                 raise RuntimeError(out.geterror())
-            if not out.write_image(np.ascontiguousarray(part.pixels, dtype=np.float32)):
+            if not out.write_image(_buffer(part)):
                 raise RuntimeError(out.geterror())
     finally:
         out.close()
+    _check_written(oiio, path, parts)
+    return path
+
+
+def _check_written(oiio, path: Path, parts: Sequence[ExrPart]) -> None:
     # OIIO writes zip, without an error, when it does not know the compression
     # asked for; a per-compression test would then test the wrong thing.
     written = [spec.getattribute("compression") for spec in _specs(oiio, path)]
     asked = [part.compression for part in parts]
     if written != asked:
         reference_unavailable(f"OpenImageIO {oiio.__version__} wrote compression {written}, asked for {asked}")
-    return path
+    for index, part in enumerate(parts):
+        if "uint" in part.channel_types:
+            _check_values(path, index, part)
+
+
+def _check_values(path: Path, index: int, part: ExrPart) -> None:
+    """Read the part back with OpenImageIO and check every channel holds what was asked for."""
+    as_float, names = read_exr(path, index)
+    as_uint, _ = read_exr(path, index, "uint")
+    for channel, name in enumerate(part.channels):
+        expected = _stored_values(part, channel)
+        if part.channel_types[channel] == "uint":
+            same = np.array_equal(as_uint[..., names.index(name)], expected)
+        else:
+            same = np.array_equal(as_float[..., names.index(name)].view(np.uint32), expected.view(np.uint32))
+        if not same:
+            raise RuntimeError(f"{path} part {index} channel {name!r} does not read back as written")
+
+
+# The parts of the OpenEXR file layout _write_raw_exr uses (openexr.com, "OpenEXR File Layout").
+_EXR_MAGIC = 20000630
+_EXR_VERSION = 2
+_EXR_LONG_NAMES = 0x400
+_EXR_TYPE_CODES = {"uint": 0, "half": 1, "float": 2}
+_EXR_TYPE_DTYPES = {"uint": "<u4", "half": "<f2", "float": "<f4"}
+# compression name -> (code, scanlines per block)
+_EXR_RAW_COMPRESSIONS = {"none": (0, 1), "zip": (3, 16)}
+
+
+def _attribute(name: str, type_name: str, value: bytes) -> bytes:
+    return name.encode() + b"\0" + type_name.encode() + b"\0" + struct.pack("<i", len(value)) + value
+
+
+def _extra_attribute(name: str, value) -> bytes:
+    if isinstance(value, str):
+        return _attribute(name, "string", value.encode())
+    if isinstance(value, int) and not isinstance(value, bool):
+        return _attribute(name, "int", struct.pack("<i", value))
+    if isinstance(value, float):
+        return _attribute(name, "float", struct.pack("<f", value))
+    raise ValueError(f"attribute {name!r}: a part mixing uint with half or float takes only str, int or float values")
+
+
+def _zip_block(raw: bytes) -> bytes:
+    """OpenEXR's ZIP compression of one block: split even and odd bytes, delta-encode, deflate.
+
+    Like OpenEXR, keep the raw bytes when deflating does not make them smaller;
+    a reader tells the two apart by the block's size.
+    """
+    data = np.frombuffer(raw, np.uint8)
+    split = np.concatenate([data[0::2], data[1::2]]).astype(np.int16)
+    split[1:] = (np.diff(split) + 128) & 0xFF
+    packed = zlib.compress(split.astype(np.uint8).tobytes())
+    return packed if len(packed) < len(raw) else raw
+
+
+def _write_raw_exr(path: Path, part: ExrPart) -> None:
+    """Write one part as a single-part scanline EXR, byte by byte, with every channel in its own type.
+
+    Used only for parts that mix uint with half or float channels, which
+    OpenImageIO's Python writer cannot store exactly; ``write_exr`` checks the
+    result with OpenImageIO.
+    """
+    if part.tile or part.compression not in _EXR_RAW_COMPRESSIONS:
+        raise ValueError(
+            f"a part mixing uint with half or float channels is written scanline with compression "
+            f"{sorted(_EXR_RAW_COMPRESSIONS)}, not tile={part.tile} compression={part.compression!r}"
+        )
+    height, width, nchannels = part.pixels.shape
+    if nchannels != len(part.channels):
+        raise ValueError(f"{nchannels} channels of pixels but {len(part.channels)} channel names")
+    code, lines_per_block = _EXR_RAW_COMPRESSIONS[part.compression]
+    # OpenEXR stores channels sorted by name, each scanline channel after channel.
+    order = sorted(range(nchannels), key=lambda channel: part.channels[channel].encode())
+    planes = []
+    chlist = b""
+    for channel in order:
+        pixel_type = part.channel_types[channel]
+        planes.append(_stored_values(part, channel).astype(_EXR_TYPE_DTYPES[pixel_type]))
+        chlist += part.channels[channel].encode() + b"\0" + struct.pack("<iB3xii", _EXR_TYPE_CODES[pixel_type], 0, 1, 1)
+    x, y = part.origin
+    full_x, full_y, full_width, full_height = part.display_window or (x, y, width, height)
+    attributes = {
+        "channels": _attribute("channels", "chlist", chlist + b"\0"),
+        "compression": _attribute("compression", "compression", bytes([code])),
+        "dataWindow": _attribute("dataWindow", "box2i", struct.pack("<4i", x, y, x + width - 1, y + height - 1)),
+        "displayWindow": _attribute(
+            "displayWindow",
+            "box2i",
+            struct.pack("<4i", full_x, full_y, full_x + full_width - 1, full_y + full_height - 1),
+        ),
+        "lineOrder": _attribute("lineOrder", "lineOrder", b"\0"),
+        "pixelAspectRatio": _attribute("pixelAspectRatio", "float", struct.pack("<f", 1.0)),
+        "screenWindowCenter": _attribute("screenWindowCenter", "v2f", struct.pack("<2f", 0.0, 0.0)),
+        "screenWindowWidth": _attribute("screenWindowWidth", "float", struct.pack("<f", 1.0)),
+    }
+    if part.name:
+        attributes["name"] = _attribute("name", "string", part.name.encode())
+    for name, value in part.attributes.items():
+        attributes[name] = _extra_attribute(name, value)
+    names = [*attributes, *part.channels]
+    flags = _EXR_LONG_NAMES if any(len(name.encode()) > 31 for name in names) else 0
+    header = struct.pack("<ii", _EXR_MAGIC, _EXR_VERSION | flags)
+    header += b"".join(attributes[name] for name in sorted(attributes)) + b"\0"
+    blocks = []
+    for first in range(0, height, lines_per_block):
+        rows = range(first, min(first + lines_per_block, height))
+        raw = b"".join(plane[row].tobytes() for row in rows for plane in planes)
+        data = _zip_block(raw) if part.compression == "zip" else raw
+        blocks.append(struct.pack("<ii", y + first, len(data)) + data)
+    offsets, position = [], len(header) + 8 * len(blocks)
+    for block in blocks:
+        offsets.append(position)
+        position += len(block)
+    path.write_bytes(header + struct.pack(f"<{len(offsets)}Q", *offsets) + b"".join(blocks))
 
 
 def _specs(oiio, path: Path) -> list:
@@ -123,9 +325,19 @@ def _specs(oiio, path: Path) -> list:
         inp.close()
 
 
-def read_exr(path, subimage: int = 0) -> tuple[np.ndarray, tuple[str, ...]]:
-    """Read one part with OpenImageIO directly: ([H, W, C] float32, channel names)."""
+def read_exr(path, subimage: int = 0, pixel_type: str = "float") -> tuple[np.ndarray, tuple[str, ...]]:
+    """Read one part with OpenImageIO directly: ([H, W, C] array, channel names).
+
+    The array covers the part's data window. With ``pixel_type="float"`` it is
+    float32: half and float channels exactly, uint channels scaled to [0, 1] as
+    OpenImageIO converts them. With ``"uint"`` it is uint32: exact for uint
+    channels, meaningless for the others.
+    """
     oiio = import_reference("OpenImageIO")
+    formats = {"float": (oiio.FLOAT, np.float32), "uint": (oiio.UINT32, np.uint32)}
+    if pixel_type not in formats:
+        raise ValueError(f"pixel_type is one of {sorted(formats)}, got {pixel_type!r}")
+    oiio_format, dtype = formats[pixel_type]
     inp = oiio.ImageInput.open(str(path))
     if inp is None:
         raise RuntimeError(oiio.geterror())
@@ -133,14 +345,41 @@ def read_exr(path, subimage: int = 0) -> tuple[np.ndarray, tuple[str, ...]]:
         if not inp.seek_subimage(subimage, 0):
             raise IndexError(f"{path} has no subimage {subimage}")
         spec = inp.spec()
-        pixels = inp.read_image(subimage, 0, 0, spec.nchannels, "float")
+        pixels = inp.read_image(subimage, 0, 0, spec.nchannels, oiio_format)
         if pixels is None:
             raise RuntimeError(inp.geterror())
-        return np.asarray(pixels, dtype=np.float32).reshape(spec.height, spec.width, spec.nchannels), tuple(
-            spec.channelnames
-        )
+        if pixels.dtype != dtype:
+            raise RuntimeError(f"OpenImageIO returned {pixels.dtype} for a {pixel_type} read of {path}")
+        return pixels.reshape(spec.height, spec.width, spec.nchannels), tuple(spec.channelnames)
     finally:
         inp.close()
+
+
+def read_exr_header(path) -> tuple[dict[str, Any], ...]:
+    """Each part's header as OpenImageIO reads it, one dict per part.
+
+    Keys: ``name`` (the part name, None when absent), ``data_window`` and
+    ``display_window`` as (x, y, width, height), ``channels`` as
+    ((name, type), ...) in OpenImageIO's order, ``compression``, ``deep``, and
+    ``cryptomatte`` (the ``cryptomatte/*`` attributes).
+    """
+    oiio = import_reference("OpenImageIO")
+    parts = []
+    for spec in _specs(oiio, Path(path)):
+        types = [str(f) for f in spec.channelformats] or [str(spec.format)] * spec.nchannels
+        attributes = {attribute.name: attribute.value for attribute in spec.extra_attribs}
+        parts.append(
+            {
+                "name": attributes.get("name"),
+                "data_window": (spec.x, spec.y, spec.width, spec.height),
+                "display_window": (spec.full_x, spec.full_y, spec.full_width, spec.full_height),
+                "channels": tuple(zip(spec.channelnames, types)),
+                "compression": attributes.get("compression"),
+                "deep": bool(spec.deep),
+                "cryptomatte": {k: v for k, v in attributes.items() if k.startswith("cryptomatte/")},
+            }
+        )
+    return tuple(parts)
 
 
 def as_pixel_type(values: np.ndarray, pixel_type: str) -> np.ndarray:
