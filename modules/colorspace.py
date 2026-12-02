@@ -1,83 +1,313 @@
-import contextlib
-import torch
-import numpy as np
-import colour
-import logging
+"""CoCo Colorspace: convert IMAGE pixels between the colourspaces in its list.
 
-# Import batch processing utilities
-try:
-    from ..utils.batch_utils import BatchProcessor, log_batch_processing
-except ImportError:
-    # Fallback if utils not available
-    class BatchProcessor:
-        @staticmethod
-        def validate_batch_tensor(tensor, expected_dims=4, tensor_name="input"):
-            return tensor.shape
-        @staticmethod
-        def reshape_for_processing(tensor, preserve_alpha=True):
-            img_np = tensor.cpu().numpy()
-            return img_np.reshape(-1, img_np.shape[-1]), None, img_np.shape
-        @staticmethod
-        def reshape_from_processing(processed_rgb, alpha_channel, original_shape, target_device):
-            return torch.from_numpy(processed_rgb.reshape(original_shape)).to(target_device)
-    def log_batch_processing(tensor, operation, name="tensor"):
-        pass
+Correct, for this node, means the result OpenColorIO 2.6 gives with its built-in
+ACES studio config; tests/test_colorspace.py checks every pair against it. OCIO
+is not a dependency. Each option is a set of primaries with a white point plus
+a transfer curve, and the conversion is three steps in numpy:
+
+1. Decode the source curve to linear. The linear values are held in float32,
+   as OCIO and ComfyUI's IMAGE hold them, so a code value that decodes past
+   the float32 range (ACEScct above about 7.9) becomes inf, as it does in OCIO.
+2. Apply one 3x3 matrix between the two sets of primaries, built from their
+   chromaticities, with the Bradford transform between the ACES white and D65
+   (as the studio config does). Spaces that share primaries skip this step.
+3. Encode the target curve.
+
+Pixel contract:
+- The input is an IMAGE, [batch, height, width, 3 or 4]. Any other shape raises
+  ValueError. A fourth channel (alpha) is copied unchanged.
+- The output is float32 whatever the input dtype.
+- Nothing is clipped: values above 1 and below 0 come out as the reference
+  gives them. ACEScc's own curve maps every negative to one code value and
+  decodes to at most 65504, as its specification (S-2014-003) says.
+- NaN and +-Inf are never replaced by a finite value. A non-finite channel can
+  make the rest of its pixel non-finite, because the matrix mixes channels; it
+  never changes another pixel.
+- "Raw" on either side, a space to itself, and two names for the same space
+  (sRGB Linear and Rec.709 Linear) return the input unchanged, bit for bit.
+"""
+
+from __future__ import annotations
+
+import functools
+import logging
+from collections.abc import Callable
+from typing import NamedTuple
+
+import numpy as np
+import torch
 
 # Import centralized logging setup
 try:
     from ..utils.debug_utils import setup_logging
+
     setup_logging()
 except ImportError:
     logging.basicConfig(level=logging.INFO)
 
 logger = logging.getLogger(__name__)
 
+Curve = Callable[[np.ndarray], np.ndarray]
+
+
+class Gamut(NamedTuple):
+    """RGB primaries and white point, as CIE 1931 xy chromaticities."""
+
+    red: tuple[float, float]
+    green: tuple[float, float]
+    blue: tuple[float, float]
+    white: tuple[float, float]
+
+
+class TransferCurve(NamedTuple):
+    decode: Curve  # encoded -> linear
+    encode: Curve  # linear -> encoded
+
+
+ACES_WHITE = (0.32168, 0.33767)  # SMPTE ST 2065-1
+D65 = (0.3127, 0.3290)
+
+AP0 = Gamut((0.7347, 0.2653), (0.0, 1.0), (0.0001, -0.0770), ACES_WHITE)  # ACES2065-1, SMPTE ST 2065-1
+AP1 = Gamut((0.713, 0.293), (0.165, 0.830), (0.128, 0.044), ACES_WHITE)  # ACEScg, ACEScc, ACEScct
+REC709 = Gamut((0.64, 0.33), (0.30, 0.60), (0.15, 0.06), D65)  # ITU-R BT.709; sRGB has the same primaries
+P3_D65 = Gamut((0.680, 0.320), (0.265, 0.690), (0.150, 0.060), D65)  # Display P3
+REC2020 = Gamut((0.708, 0.292), (0.170, 0.797), (0.131, 0.046), D65)  # ITU-R BT.2020
+ADOBE_RGB = Gamut((0.64, 0.33), (0.21, 0.71), (0.15, 0.06), D65)  # Adobe RGB (1998)
+
+# Bradford cone response matrix: the chromatic adaptation OCIO's ACES configs use.
+BRADFORD = np.array(
+    [
+        [0.8951, 0.2664, -0.1614],
+        [-0.7502, 1.7135, 0.0367],
+        [0.0389, -0.0685, 1.0296],
+    ]
+)
+
+
+def _xy_to_xyz(xy: tuple[float, float]) -> np.ndarray:
+    x, y = xy
+    return np.array([x / y, 1.0, (1.0 - x - y) / y])
+
+
+def _rgb_to_xyz(gamut: Gamut) -> np.ndarray:
+    primaries = np.stack([_xy_to_xyz(gamut.red), _xy_to_xyz(gamut.green), _xy_to_xyz(gamut.blue)], axis=1)
+    return primaries * np.linalg.solve(primaries, _xy_to_xyz(gamut.white))
+
+
+def _bradford(src_white: tuple[float, float], dst_white: tuple[float, float]) -> np.ndarray:
+    if src_white == dst_white:
+        return np.eye(3)
+    gain = (BRADFORD @ _xy_to_xyz(dst_white)) / (BRADFORD @ _xy_to_xyz(src_white))
+    return np.linalg.solve(BRADFORD, gain[:, None] * BRADFORD)
+
+
+@functools.cache
+def rgb_to_rgb_matrix(src: Gamut, dst: Gamut) -> np.ndarray:
+    """The 3x3 matrix taking linear RGB in ``src`` to linear RGB in ``dst``."""
+    return np.linalg.solve(_rgb_to_xyz(dst), _bradford(src.white, dst.white) @ _rgb_to_xyz(src))
+
+
+# Transfer curves. Each takes and returns float64 arrays; the code is written so
+# that NaN stays NaN and no branch a value does not take can warn.
+
+
+def _exponent_with_linear(gamma: float, offset: float) -> TransferCurve:
+    """A power curve with a linear toe, joined so that value and slope are continuous.
+
+    This is OCIO's ExponentWithLinearTransform (the "moncurve"), which the
+    studio config uses for sRGB and Camera Rec.709. The toe continues below 0,
+    so negatives stay negative.
+    """
+    encoded_break = offset / (gamma - 1.0)
+    linear_break = ((encoded_break + offset) / (1.0 + offset)) ** gamma
+    slope = encoded_break / linear_break
+
+    def decode(v):
+        power = ((np.maximum(v, encoded_break) + offset) / (1.0 + offset)) ** gamma
+        return np.where(v <= encoded_break, v / slope, power)
+
+    def encode(lin):
+        power = (1.0 + offset) * np.maximum(lin, linear_break) ** (1.0 / gamma) - offset
+        return np.where(lin <= linear_break, lin * slope, power)
+
+    return TransferCurve(decode, encode)
+
+
+def _mirrored_power(gamma: float) -> TransferCurve:
+    """A pure power curve, mirrored for negatives (OCIO's ``MIRROR NEGS`` display transforms)."""
+    return TransferCurve(
+        decode=lambda v: np.copysign(np.abs(v) ** gamma, v),
+        encode=lambda lin: np.copysign(np.abs(lin) ** (1.0 / gamma), lin),
+    )
+
+
+def _pass_through_power(gamma: float) -> TransferCurve:
+    """A pure power curve that leaves negatives unchanged (OCIO's ExponentTransform ``pass_thru``)."""
+    return TransferCurve(
+        decode=lambda v: np.where(v < 0, v, np.abs(v) ** gamma),
+        encode=lambda lin: np.where(lin < 0, lin, np.abs(lin) ** (1.0 / gamma)),
+    )
+
+
+# ACEScct, Academy S-2016-001.
+ACESCCT_X_BRK = 0.0078125
+ACESCCT_Y_BRK = 0.155251141552511
+ACESCCT_A = 10.5402377416545
+ACESCCT_B = 0.0729055341958355
+
+
+def _acescct_decode(v):
+    log = np.exp2(np.maximum(v, ACESCCT_Y_BRK) * 17.52 - 9.72)
+    return np.where(v <= ACESCCT_Y_BRK, (v - ACESCCT_B) / ACESCCT_A, log)
+
+
+def _acescct_encode(lin):
+    log = (np.log2(np.maximum(lin, ACESCCT_X_BRK)) + 9.72) / 17.52
+    return np.where(lin <= ACESCCT_X_BRK, ACESCCT_A * lin + ACESCCT_B, log)
+
+
+# ACEScc, Academy S-2014-003.
+HALF_MAX = 65504.0
+
+
+def _acescc_decode(v):
+    lin = np.exp2(v * 17.52 - 9.72)
+    lin = np.where(v < (9.72 - 15.0) / 17.52, (lin - 2.0**-16) * 2.0, lin)
+    return np.where(v >= (np.log2(HALF_MAX) + 9.72) / 17.52, HALF_MAX, lin)
+
+
+def _acescc_encode(lin):
+    # The spec's first case, lin <= 0, gives log2(2^-16): the toe formula at 0.
+    toe = (np.log2(2.0**-16 + np.maximum(lin, 0.0) * 0.5) + 9.72) / 17.52
+    log = (np.log2(np.maximum(lin, 2.0**-15)) + 9.72) / 17.52
+    return np.where(lin < 2.0**-15, toe, log)
+
+
+# BT.2020 camera OETF, ITU-R BT.2020-2 Table 4, with the precise constants that
+# make the two segments meet with the same value and slope.
+BT2020_ALPHA = 1.09929682680944
+BT2020_BETA = 0.018053968510807
+
+
+def _bt2020_decode(v):
+    encoded_break = 4.5 * BT2020_BETA
+    power = ((np.maximum(v, encoded_break) + (BT2020_ALPHA - 1.0)) / BT2020_ALPHA) ** (1.0 / 0.45)
+    return np.where(v < encoded_break, v / 4.5, power)
+
+
+def _bt2020_encode(lin):
+    power = BT2020_ALPHA * np.maximum(lin, BT2020_BETA) ** 0.45 - (BT2020_ALPHA - 1.0)
+    return np.where(lin < BT2020_BETA, 4.5 * lin, power)
+
+
+SRGB_CURVE = _exponent_with_linear(2.4, 0.055)  # IEC 61966-2-1 as OCIO's sRGB
+CAMERA_REC709_CURVE = _exponent_with_linear(1.0 / 0.45, 0.099)  # BT.709 OETF as OCIO's Camera Rec.709
+REC1886_CURVE = _mirrored_power(2.4)  # ITU-R BT.1886 with black at 0
+BT2020_CURVE = TransferCurve(_bt2020_decode, _bt2020_encode)
+ADOBE_RGB_CURVE = _pass_through_power(563.0 / 256.0)  # Adobe RGB (1998) 4.3.1.2: 2.19921875
+ACESCCT_CURVE = TransferCurve(_acescct_decode, _acescct_encode)
+ACESCC_CURVE = TransferCurve(_acescc_decode, _acescc_encode)
+
+RAW = "Raw"
+
+# Node option -> (primaries, transfer curve or None for linear). The order is
+# the order of the UI list; saved workflows store the option strings by name,
+# so existing strings must never change. "Raw" is data: never converted.
+COLOURSPACES: dict[str, tuple[Gamut, TransferCurve | None] | None] = {
+    "ACES2065-1": (AP0, None),
+    "ACEScg": (AP1, None),
+    "ACEScct": (AP1, ACESCCT_CURVE),
+    "ACEScc": (AP1, ACESCC_CURVE),
+    "sRGB": (REC709, SRGB_CURVE),
+    "sRGB Linear": (REC709, None),
+    "Rec.709": (REC709, CAMERA_REC709_CURVE),
+    "Rec.709 Linear": (REC709, None),
+    "Rec.709 Display (Rec.1886)": (REC709, REC1886_CURVE),
+    "Display P3": (P3_D65, SRGB_CURVE),
+    "Display P3 Linear": (P3_D65, None),
+    "Rec.2020": (REC2020, BT2020_CURVE),
+    "Rec.2020 Linear": (REC2020, None),
+    "Rec.2020 Display (Rec.1886)": (REC2020, REC1886_CURVE),
+    "Adobe RGB": (ADOBE_RGB, ADOBE_RGB_CURVE),
+    "Adobe RGB Linear": (ADOBE_RGB, None),
+    RAW: None,
+}
+
+
+class ConversionSteps(NamedTuple):
+    decode: Curve | None
+    matrix: np.ndarray | None
+    encode: Curve | None
+
+
+def conversion_steps(src: str, dst: str) -> ConversionSteps | None:
+    """The steps from option ``src`` to option ``dst``; None when the pixels pass through unchanged."""
+    for name in (src, dst):
+        if name not in COLOURSPACES:
+            raise ValueError(f"unknown colourspace {name!r}; the options are {list(COLOURSPACES)}")
+    if src == dst or RAW in (src, dst):
+        return None
+    src_gamut, src_curve = COLOURSPACES[src]
+    dst_gamut, dst_curve = COLOURSPACES[dst]
+    if src_gamut == dst_gamut and src_curve is dst_curve:
+        return None
+    return ConversionSteps(
+        decode=src_curve.decode if src_curve else None,
+        matrix=None if src_gamut == dst_gamut else rgb_to_rgb_matrix(src_gamut, dst_gamut),
+        encode=dst_curve.encode if dst_curve else None,
+    )
+
+
+def _apply_curve(curve: Curve, values: np.ndarray) -> np.ndarray:
+    """Apply a curve, keeping NaN and +-Inf as they are (a curve could map them to a finite value)."""
+    out = curve(values)
+    np.copyto(out, values, where=~np.isfinite(values))
+    return out
+
+
+def _convert_rgb(rgb: np.ndarray, steps: ConversionSteps) -> np.ndarray:
+    """Convert float32 RGB rows, shape (N, 3); returns float64."""
+    linear = rgb
+    if steps.decode is not None:
+        linear = _apply_curve(steps.decode, rgb.astype(np.float64)).astype(np.float32)
+    values = linear.astype(np.float64)
+    if steps.matrix is not None:
+        values = values @ steps.matrix.T
+    if steps.encode is not None:
+        values = _apply_curve(steps.encode, values)
+    return values
+
+
+# Pixels converted at a time, to bound the float64 working memory (about 24 MB per array).
+CHUNK_PIXELS = 1 << 20
+
+
+def convert_pixels(pixels: np.ndarray, steps: ConversionSteps) -> np.ndarray:
+    """Convert float32 pixels with 3 or 4 channels in the last axis; a fourth is copied unchanged."""
+    flat = pixels.reshape(-1, pixels.shape[-1])
+    out = np.empty(flat.shape, dtype=np.float32)
+    out[:, 3:] = flat[:, 3:]
+    # inf - inf in the matrix, and overflow in a decode or the cast to float32,
+    # are expected; they are how NaN and inf propagate.
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        for start in range(0, len(flat), CHUNK_PIXELS):
+            rows = slice(start, start + CHUNK_PIXELS)
+            out[rows, :3] = _convert_rgb(flat[rows, :3], steps)
+    return out.reshape(pixels.shape)
+
+
+def check_image_shape(images: torch.Tensor) -> None:
+    if images.ndim != 4 or images.shape[-1] not in (3, 4):
+        raise ValueError(
+            "Colorspace conversion needs an IMAGE of shape [batch, height, width, channels] "
+            f"with 3 (RGB) or 4 (RGBA) channels; got shape {list(images.shape)}"
+        )
+
+
 class ColorspaceNode:
-    """Simplified colorspace converter using colour-science library."""
+    """Convert images between colourspaces; see the module docstring for the rules."""
 
-    # Map user-friendly names to colour-science names
-    colorspace_mapping = {
-        # ACES colorspaces
-        "ACES2065-1": "ACES2065-1",  # Linear scene-referred ACES
-        "ACEScg": "ACEScg",          # Linear scene-referred ACEScg
-        "ACEScct": "ACEScct",        # Log-encoded ACEScg with toe
-        "ACEScc": "ACEScc",          # Log-encoded ACES
-
-        # sRGB and Rec.709
-        "sRGB": "sRGB",                  # Standard display-referred sRGB (non-linear)
-        "sRGB Linear": "sRGB",           # Linear version of sRGB
-        "Rec.709": "ITU-R BT.709",       # Standard Rec.709 (scene-referred)
-        "Rec.709 Linear": "ITU-R BT.709", # Linear version of Rec.709
-
-        # Display P3
-        "Display P3": "Display P3",       # Apple's Display P3 (non-linear)
-        "Display P3 Linear": "Display P3", # Linear version of Display P3
-
-        # Rec.2020
-        "Rec.2020": "ITU-R BT.2020",       # Standard Rec.2020 (non-linear)
-        "Rec.2020 Linear": "ITU-R BT.2020", # Linear version of Rec.2020
-
-        # Adobe RGB
-        "Adobe RGB": "Adobe RGB (1998)",       # Standard Adobe RGB (non-linear)
-        "Adobe RGB Linear": "Adobe RGB (1998)", # Linear version of Adobe RGB
-
-        # Raw/passthrough
-        "Raw": "Raw",  # No colorspace conversion
-    }
-
-    # Track which colorspaces need encoding/decoding
-    encoded_spaces = {
-        "sRGB",  # Standard sRGB is encoded (non-linear)
-        "ACEScct",  # ACEScct is an encoded version of ACEScg
-        "ACEScc",   # ACEScc is an encoded version of ACES2065-1
-    }
-
-    # Available colorspaces for the UI
-    available_colorspaces = list(colorspace_mapping.keys())
-
-    def __init__(self):
-        self.type = "ColorspaceNode"
-        logger.debug(f"Initialized with {len(self.available_colorspaces)} colorspaces")
+    available_colorspaces = list(COLOURSPACES)
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -94,281 +324,12 @@ class ColorspaceNode:
     FUNCTION = "convert_colorspace"
     CATEGORY = "COCO Tools/Processing"
 
-    @classmethod
-    def IS_CHANGED(cls, images, from_colorspace, to_colorspace, **kwargs):
-        """
-        Smart caching based on input tensor properties and colorspace parameters.
-        Only re-execute when inputs or parameters actually change.
-        """
-        try:
-            # Hash based on tensor properties
-            tensor_hash = f"{images.shape}_{images.dtype}_{images.device}"
-
-            # Include colorspace parameters
-            param_hash = f"{from_colorspace}_{to_colorspace}"
-
-            # Sample a few pixel values for content-aware caching
-            # Take samples from corners and center to detect actual data changes
-            sample_indices = [
-                (0, 0, 0, 0),  # Top-left of first image
-                (0, -1, -1, 0),  # Bottom-right of first image
-                (0, images.shape[1]//2, images.shape[2]//2, 0),  # Center of first image
-            ]
-            samples = []
-            for idx in sample_indices:
-                with contextlib.suppress(IndexError, RuntimeError):
-                    samples.append(f"{images[idx].item():.6f}")
-            sample_hash = "_".join(samples)
-
-            return f"{tensor_hash}_{param_hash}_{sample_hash}"
-        except Exception:
-            # If anything goes wrong, always execute
-            return float("NaN")
-
-    def _is_encoded_colorspace(self, colorspace_name: str) -> bool:
-        """Check if a colorspace name indicates encoded (non-linear) data."""
-        # Explicitly encoded spaces
-        if colorspace_name in self.encoded_spaces:
-            return True
-
-        # Linear spaces are not encoded
-        if "Linear" in colorspace_name:
-            return False
-
-        # Default encoding status for common colorspaces
-        default_encoded = {
-            "sRGB": True,
-            "Rec.709": True,
-            "Display P3": True,
-            "Rec.2020": True,
-            "Adobe RGB": True,
-            "ACES2065-1": False,  # Linear by default
-            "ACEScg": False,      # Linear by default
-            "Raw": False          # Raw is always linear
-        }
-
-        # Check if the colorspace is in the default encoding status dictionary
-        if colorspace_name in default_encoded:
-            return default_encoded[colorspace_name]
-
-        # For unknown colorspaces, assume they are linear
-        return False
-
-    def _apply_gamma_encoding(self, rgb: np.ndarray, colorspace: str) -> np.ndarray:
-        """Apply gamma encoding (linear → encoded) using inverse EOTF."""
-        # Handle standard colorspaces
-        if (colorspace == "sRGB" or "sRGB" in colorspace) and "Linear" not in colorspace:
-            # Apply inverse sRGB EOTF (linear → encoded)
-            return colour.models.eotf_inverse_sRGB(rgb)
-        elif (colorspace == "Rec.709" or "Rec.709" in colorspace) and "Linear" not in colorspace:
-            # BT.709 has its own OETF distinct from sRGB
-            return colour.models.oetf_BT709(rgb)
-        elif (colorspace == "Display P3" or "Display P3" in colorspace) and "Linear" not in colorspace:
-            # Display P3 uses the same transfer function as sRGB
-            return colour.models.eotf_inverse_sRGB(rgb)
-        elif (colorspace == "Rec.2020" or "Rec.2020" in colorspace) and "Linear" not in colorspace:
-            # Rec.2020 uses BT.1886 transfer function
-            return colour.models.eotf_inverse_BT1886(rgb)
-        elif (colorspace == "Adobe RGB" or "Adobe RGB" in colorspace) and "Linear" not in colorspace:
-            # Adobe RGB uses a gamma of 2.2
-            return np.power(np.maximum(rgb, 0), 1/2.2)
-
-        # Handle ACES colorspaces
-        elif colorspace == "ACEScc":
-            # Apply ACEScc encoding (log encoding for ACES)
-            return colour.models.log_encoding_ACEScc(rgb)
-        elif colorspace == "ACEScct":
-            # Apply ACEScct encoding (log encoding with toe for ACEScg)
-            return colour.models.log_encoding_ACEScct(rgb)
-
-        # Handle other gamma values
-        elif "Gamma 2.2" in colorspace:
-            return np.power(np.maximum(rgb, 0), 1/2.2)
-        elif "Gamma 2.4" in colorspace:
-            return np.power(np.maximum(rgb, 0), 1/2.4)
-
-        # Linear colorspaces don't need encoding
-        else:
-            return rgb
-
-    def _apply_gamma_decoding(self, rgb: np.ndarray, colorspace: str) -> np.ndarray:
-        """Apply gamma decoding (encoded → linear) using EOTF."""
-        # Handle standard colorspaces
-        if (colorspace == "sRGB" or "sRGB" in colorspace) and "Linear" not in colorspace:
-            # Apply sRGB EOTF (encoded → linear)
-            return colour.models.eotf_sRGB(rgb)
-        elif (colorspace == "Rec.709" or "Rec.709" in colorspace) and "Linear" not in colorspace:
-            # BT.709 has its own OETF distinct from sRGB
-            return colour.models.oetf_inverse_BT709(rgb)
-        elif (colorspace == "Display P3" or "Display P3" in colorspace) and "Linear" not in colorspace:
-            # Display P3 uses the same transfer function as sRGB
-            return colour.models.eotf_sRGB(rgb)
-        elif (colorspace == "Rec.2020" or "Rec.2020" in colorspace) and "Linear" not in colorspace:
-            # Rec.2020 uses BT.1886 transfer function
-            return colour.models.eotf_BT1886(rgb)
-        elif (colorspace == "Adobe RGB" or "Adobe RGB" in colorspace) and "Linear" not in colorspace:
-            # Adobe RGB uses a gamma of 2.2
-            return np.power(np.maximum(rgb, 0), 2.2)
-
-        # Handle ACES colorspaces
-        elif colorspace == "ACEScc":
-            # Apply ACEScc decoding (inverse log encoding for ACES)
-            return colour.models.log_decoding_ACEScc(rgb)
-        elif colorspace == "ACEScct":
-            # Apply ACEScct decoding (inverse log encoding with toe for ACEScg)
-            return colour.models.log_decoding_ACEScct(rgb)
-
-        # Handle other gamma values
-        elif "Gamma 2.2" in colorspace:
-            return np.power(np.maximum(rgb, 0), 2.2)
-        elif "Gamma 2.4" in colorspace:
-            return np.power(np.maximum(rgb, 0), 2.4)
-
-        # Linear colorspaces don't need decoding
-        else:
-            return rgb
-
     def convert_colorspace(self, images: torch.Tensor, from_colorspace: str, to_colorspace: str) -> tuple[torch.Tensor]:
-        """
-        Convert images between colorspaces using colour-science library.
-
-        Args:
-            images: Input images as torch tensor [B, H, W, C]
-            from_colorspace: Source colorspace name
-            to_colorspace: Target colorspace name
-
-        Returns:
-            Tuple containing the converted images as torch tensor
-        """
-        # Log batch processing info
-        log_batch_processing(images, f"Converting from '{from_colorspace}' to '{to_colorspace}'", "input")
-
-        # If source and target are the same, return original
-        if from_colorspace == to_colorspace:
-            logger.debug("Source and target colorspaces are the same")
-            return (images,)
-
-        # Convert to numpy
-        img_np = images.cpu().numpy()
-        logger.debug(f"Input range: min={img_np.min():.6f}, max={img_np.max():.6f}")
-
-        # Handle problematic values
-        if np.isnan(img_np).any() or np.isinf(img_np).any():
-            logger.warning("Input contains NaN/Inf values, cleaning...")
-            img_np = np.nan_to_num(img_np, nan=0.0, posinf=1.0, neginf=0.0)
-            images = torch.from_numpy(img_np).to(images.device)
-
-        try:
-            # Handle special cases first
-            if from_colorspace == "Raw" or to_colorspace == "Raw":
-                logger.debug("Raw colorspace detected, returning input unchanged")
-                return (images,)
-
-            # Get the colour-science colorspace names
-            from_cs = self.colorspace_mapping.get(from_colorspace)
-            to_cs = self.colorspace_mapping.get(to_colorspace)
-
-            if not from_cs or not to_cs:
-                logger.error(f"Unsupported colorspaces: {from_colorspace} -> {to_colorspace}")
-                return (images,)
-
-            # Handle encoding/decoding
-            working_img = img_np.copy()
-
-            # Step 1: Decode input if it's encoded
-            if self._is_encoded_colorspace(from_colorspace):
-                logger.debug(f"Decoding {from_colorspace}")
-                working_img = self._apply_gamma_decoding(working_img, from_colorspace)
-
-            # Step 2: Convert between colorspaces (linear to linear)
-            if from_cs != to_cs and from_cs != "Raw" and to_cs != "Raw":
-                logger.debug(f"Converting colorspace: {from_cs} -> {to_cs}")
-
-                # Handle special case where both map to same underlying space
-                if from_cs == to_cs:
-                    logger.debug("Same underlying colorspace, skipping conversion")
-                else:
-                    # Use batch processing utilities for reshaping
-                    working_tensor = torch.from_numpy(working_img)
-                    rgb_data, alpha_channel, original_shape = BatchProcessor.reshape_for_processing(
-                        working_tensor, preserve_alpha=True
-                    )
-
-                    # Apply the colorspace conversion
-                    try:
-                        converted_rgb = colour.RGB_to_RGB(
-                            rgb_data,
-                            input_colourspace=from_cs,
-                            output_colourspace=to_cs,
-                            apply_cctf_decoding=False,  # We handle encoding separately
-                            apply_cctf_encoding=False
-                        )
-                        logger.debug("Colorspace conversion successful")
-                    except Exception as e:
-                        logger.error(f"Colour-science conversion failed: {e}")
-                        # Try with chromatic adaptation
-                        try:
-                            converted_rgb = colour.RGB_to_RGB(
-                                rgb_data,
-                                input_colourspace=from_cs,
-                                output_colourspace=to_cs,
-                                apply_cctf_decoding=False,
-                                apply_cctf_encoding=False,
-                                chromatic_adaptation_transform='CAT02'
-                            )
-                            logger.debug("Colorspace conversion with CAT02 successful")
-                        except Exception as e2:
-                            logger.error(f"All conversion attempts failed: {e2}")
-                            # Return original image
-                            return (images,)
-
-                    # Use batch processing utilities to reshape back
-                    working_tensor = BatchProcessor.reshape_from_processing(
-                        converted_rgb, alpha_channel, original_shape, images.device
-                    )
-                    working_img = working_tensor.cpu().numpy()
-
-            # Step 3: Encode output if needed
-            if self._is_encoded_colorspace(to_colorspace):
-                logger.debug(f"Encoding to {to_colorspace}")
-                working_img = self._apply_gamma_encoding(working_img, to_colorspace)
-
-            # Handle clipping based on colorspace
-            # For HDR colorspaces like ACES, we don't want to clip to 0-1
-            is_hdr_colorspace = any(hdr_space in to_colorspace for hdr_space in ["ACES", "Raw", "Linear"])
-            is_aces = any(aces in to_colorspace for aces in ["ACEScg", "ACES2065", "ACEScc", "ACEScct"])
-
-            if not is_hdr_colorspace:
-                # For display-referred spaces, clip to 0-1
-                working_img = np.clip(working_img, 0.0, 1.0)
-            elif not is_aces:
-                # For non-ACES HDR/scene-referred spaces, clamp negatives but allow values > 1.0
-                working_img = np.maximum(working_img, 0.0)
-
-                # Log if we have values > 1.0 (common in HDR)
-                if np.any(working_img > 1.0):
-                    max_val = np.max(working_img)
-                    logger.debug(f"HDR values detected: max={max_val:.6f}")
-            else:
-                # ACES colorspaces legitimately use negative values, preserve them
-                neg_count = np.sum(working_img < 0)
-                if neg_count > 0:
-                    logger.debug(f"ACES colorspace preserving {neg_count} negative values")
-
-                # Log if we have values > 1.0 (common in HDR/ACES)
-                if np.any(working_img > 1.0):
-                    max_val = np.max(working_img)
-                    logger.debug(f"ACES HDR values detected: max={max_val:.6f}")
-
-            # Convert back to torch tensor
-            result_tensor = torch.from_numpy(working_img).to(images.device)
-
-            logger.debug(f"Output range: min={result_tensor.min().item():.6f}, max={result_tensor.max().item():.6f}")
-
-            return (result_tensor,)
-
-        except Exception as e:
-            logger.error(f"Conversion failed: {e}")
-            import traceback
-            logger.error(traceback.format_exc())
-            return (images,)
+        """Convert ``images`` [B, H, W, 3 or 4] from one option to another; returns float32."""
+        steps = conversion_steps(from_colorspace, to_colorspace)
+        check_image_shape(images)
+        logger.debug("Converting %s from %s to %s", list(images.shape), from_colorspace, to_colorspace)
+        if steps is None:
+            return (images.to(dtype=torch.float32),)
+        pixels = images.detach().to(device="cpu", dtype=torch.float32).numpy()
+        return (torch.from_numpy(convert_pixels(pixels, steps)).to(images.device),)

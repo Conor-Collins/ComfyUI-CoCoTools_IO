@@ -32,12 +32,18 @@ OCIO_CONFIG = "ocio://studio-config-latest"
 #   side (up to 2.5e-4): there the audit's colour-science path also used
 #   colour-science's sRGB matrix (defect C9) and the ITU BT.709 curve, where
 #   this uses OCIO, as for every other pair.
-#   The curve half comes from the same colour-science functions the node
-#   calls, so it does not check the node's ACEScc curve independently; the
-#   published ACEScc value of 0.18 in test_harness.py does.
+#   The curve half is colour-science's ACEScc curve; the node has its own
+#   implementation in modules/colorspace.py, so the two are separate code.
+#   test_harness.py checks this reference against the published ACEScc value
+#   of 0.18, and test_colorspace.py checks the node against the spec formula.
 # - "Rec.2020": the studio config has no encoded Rec.2020 scene space. The audit
-#   used Linear Rec.2020 with the BT.2020 OETF. Whether the node should use
-#   that OETF or a 2.4 display gamma is open (defect C5).
+#   used Linear Rec.2020 with the BT.2020 OETF, and the owner decided that
+#   "Rec.2020" means that camera curve (defect C5).
+#
+# The two "Display (Rec.1886)" options are display-referred colourspaces. OCIO
+# converts between them and the scene-referred ones through the config's
+# default view transform, "Un-tone-mapped" (ACES2065-1 to CIE XYZ D65 with
+# Bradford), so the conversion is colorimetric: no tone mapping.
 COLOURSPACES: dict[str, tuple[str, str | None]] = {
     "ACES2065-1": ("ACES2065-1", None),
     "ACEScg": ("ACEScg", None),
@@ -47,10 +53,12 @@ COLOURSPACES: dict[str, tuple[str, str | None]] = {
     "sRGB Linear": ("Linear Rec.709 (sRGB)", None),
     "Rec.709": ("Camera Rec.709", None),  # BT.709 camera OETF
     "Rec.709 Linear": ("Linear Rec.709 (sRGB)", None),
+    "Rec.709 Display (Rec.1886)": ("Rec.1886 Rec.709 - Display", None),
     "Display P3": ("sRGB Encoded P3-D65", None),
     "Display P3 Linear": ("Linear P3-D65", None),
     "Rec.2020": ("Linear Rec.2020", "BT.2020 OETF"),
     "Rec.2020 Linear": ("Linear Rec.2020", None),
+    "Rec.2020 Display (Rec.1886)": ("Rec.1886 Rec.2020 - Display", None),
     "Adobe RGB": ("Gamma 2.2 Encoded AdobeRGB", None),  # exponent 563/256
     "Adobe RGB Linear": ("Linear AdobeRGB", None),
     "Raw": ("Raw", None),  # data: no conversion to or from it
@@ -78,10 +86,26 @@ def _quiet_curve():
     return np.errstate(divide="ignore", invalid="ignore", over="ignore")
 
 
+# Colourspaces COLOURSPACES needs that the studio config lacks, added to it
+# from OCIO's built-in transforms. The studio config dropped "Rec.1886 Rec.2020
+# - Display" in v4.0.0 (ACES 2.0). Earlier studio configs define it with the
+# built-in that clamps negatives; this uses the one that mirrors them, as
+# v5.0.0 does for "Rec.1886 Rec.709 - Display", because the node never clips.
+ADDED_DISPLAY_COLOURSPACES = {
+    "Rec.1886 Rec.2020 - Display": "DISPLAY - CIE-XYZ-D65_to_REC.1886-REC.2020 - MIRROR NEGS",
+}
+
+
 @functools.cache
 def _ocio_config():
     ocio = import_reference("PyOpenColorIO")
-    return ocio.Config.CreateFromFile(OCIO_CONFIG)
+    config = ocio.Config.CreateFromFile(OCIO_CONFIG)
+    for name, builtin in ADDED_DISPLAY_COLOURSPACES.items():
+        if config.getColorSpace(name) is None:
+            space = ocio.ColorSpace(ocio.REFERENCE_SPACE_DISPLAY, name)
+            space.setTransform(ocio.BuiltinTransform(builtin), ocio.COLORSPACE_DIR_FROM_REFERENCE)
+            config.addColorSpace(space)
+    return config
 
 
 @functools.cache

@@ -18,13 +18,6 @@ from harness import colours, import_pack, reference_convert
 # relative error of a pixel is divided by its largest reference channel (at
 # least 1e-4).
 ABS_TOL, REL_TOL = 1e-4, 5e-4
-# Pairs with encoded Rec.709 on either side get the audit's Rec.709 allowance,
-# except the two with Raw, which convert nothing.
-# OCIO's "Camera Rec.709" makes the BT.709 OETF continuous: its linear toe has
-# slope 4.5125 below L = 0.01795, where the ITU curve (which the node follows)
-# has 4.5 below L = 0.018. So reference and spec differ by up to 2.5e-4, or
-# 0.28 % relative, everywhere in the toe; that is the reference, not the node.
-REC709_ABS_TOL, REC709_REL_TOL = 3e-4, 4e-3
 # A pair passes vacuously if no test colour is in range; require at least this many.
 MIN_IN_RANGE = 20
 
@@ -80,12 +73,6 @@ VERIFIED_PAIRS = [
 ]
 
 
-def _tolerances(src: str, dst: str) -> tuple[float, float]:
-    if "Rec.709" in (src, dst) and "Raw" not in (src, dst):  # with Raw it is an identity
-        return REC709_ABS_TOL, REC709_REL_TOL
-    return ABS_TOL, REL_TOL
-
-
 @pytest.mark.parametrize(("src", "dst"), VERIFIED_PAIRS, ids=[f"{s} -> {d}" for s, d in VERIFIED_PAIRS])
 def test_verified_pair_matches_ocio(src, dst):
     ColorspaceNode = import_pack("modules.colorspace").ColorspaceNode
@@ -102,9 +89,8 @@ def test_verified_pair_matches_ocio(src, dst):
     got = out.numpy().reshape(-1, 3)[in_range].astype(np.float64)
     error = np.abs(got - expected)
     relative = error / np.maximum(np.abs(expected).max(axis=1, keepdims=True), 1e-4)
-    abs_tol, rel_tol = _tolerances(src, dst)
     worst = int(np.argmax(error.max(axis=1)))
-    assert error.max() <= abs_tol and relative.max() <= rel_tol, (
-        f"max abs {error.max():.2e} (limit {abs_tol:.0e}), max rel {relative.max():.2e} (limit {rel_tol:.0e}); "
+    assert error.max() <= ABS_TOL and relative.max() <= REL_TOL, (
+        f"max abs {error.max():.2e} (limit {ABS_TOL:.0e}), max rel {relative.max():.2e} (limit {REL_TOL:.0e}); "
         f"worst input {rgb[worst]} gave {got[worst]}, reference {expected[worst]}"
     )
