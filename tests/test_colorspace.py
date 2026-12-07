@@ -46,34 +46,6 @@ IDENTITY_PAIRS = [
     ("Rec.709 Linear", "sRGB Linear"),
 ]
 
-# Pairs whose reference_convert result is wrong, and the node right, because of
-# OCIO's fast approximation of pow, log and exp (OPTIMIZATION_FAST_LOG_EXP_POW,
-# part of the default CPU processor that reference_convert uses; about 2.5e-5
-# relative error). For these pairs the test compares with the same OCIO
-# conversion computed with exact pow instead, at the same tolerances. Measured
-# with OCIO 2.6.0 and studio config v5.0.0; "exact" is OCIO with exact pow.
-#
-# ACEScct code values above about 7.86 decode past the float32 range to +inf.
-# The fast pow then encodes +-inf as a finite value; exact pow and the node
-# keep it non-finite. Errors on finite colours are within tolerance.
-# Rec.2020 Display -> sRGB and Adobe RGB: in-range colours, where the fast-pow
-# error is amplified by matrix cancellation (and by the slope 12.92 of the sRGB
-# toe) past the 1e-4 tolerance.
-REFERENCE_FAST_POW_WRONG = {
-    ("ACEScct", "sRGB"): "(10, 0, 0): default (1.197e16, -inf, -inf), exact and node (inf, -inf, -inf); 6 colours",
-    ("ACEScct", "Display P3"): "(10, 0, 0): default (1.197e16, -inf, -inf), exact and node (inf, -inf, -inf); 6 colours",
-    ("ACEScct", "Rec.709"): "(10, 0, 0): default (2.401e17, -inf, -inf), exact and node (inf, -inf, -inf); 6 colours",
-    ("ACEScct", "Adobe RGB"): "(10, 0, 0): default (3.317e17, -inf, -inf), exact and node (inf, -inf, -inf); 6 colours",
-    ("ACEScct", "Rec.709 Display (Rec.1886)"): "(16, 16, 16): default (-0, -0, -0), exact and node NaN; 16 colours",
-    ("ACEScct", "Rec.2020 Display (Rec.1886)"): "(16, 16, 16): default (-0, -0, -0), exact and node NaN; 16 colours",
-    ("Rec.2020 Display (Rec.1886)", "sRGB"): (
-        "(0.6432, 0.9838, 0.7205): default R -0.289765, exact -0.289947 (1.82e-4 apart); node within 6e-7 of exact"
-    ),
-    ("Rec.2020 Display (Rec.1886)", "Adobe RGB"): (
-        "(0.3393, 0.8824, 0.5646): default R 0.009381, exact 0.009530 (1.49e-4 apart); node within 1.5e-6 of exact"
-    ),
-}
-
 # Special float32 values, as bit patterns, for the bit-exact tests.
 SPECIAL_BITS = [
     0x00000000,  # 0
@@ -112,18 +84,6 @@ def _rgb(pixels, src: str, dst: str) -> np.ndarray:
 
 def _ids(pairs) -> list[str]:
     return [f"{src} -> {dst}" for src, dst in pairs]
-
-
-def _use_exact_pow(monkeypatch) -> None:
-    """Make reference_convert use OCIO with exact pow, log and exp (see REFERENCE_FAST_POW_WRONG)."""
-    ocio = import_reference("PyOpenColorIO")
-    flags = ocio.OptimizationFlags(ocio.OPTIMIZATION_DEFAULT & ~ocio.OPTIMIZATION_FAST_LOG_EXP_POW)
-
-    def processor(src: str, dst: str):
-        conversion = colour_reference._ocio_config().getProcessor(src, dst)
-        return conversion.getOptimizedCPUProcessor(ocio.BIT_DEPTH_F32, ocio.BIT_DEPTH_F32, flags)
-
-    monkeypatch.setattr(colour_reference, "_ocio_processor", processor)
 
 
 def _mismatches(got: np.ndarray, expected: np.ndarray) -> np.ndarray:
@@ -170,9 +130,7 @@ def test_options_and_interface():
 
 
 @pytest.mark.parametrize(("src", "dst"), PAIRS, ids=_ids(PAIRS))
-def test_pair_matches_reference(monkeypatch, src, dst):
-    if (src, dst) in REFERENCE_FAST_POW_WRONG:
-        _use_exact_pow(monkeypatch)
+def test_pair_matches_reference(src, dst):
     rgb = colours()
     expected = reference_convert(src, dst, rgb)
 
@@ -180,14 +138,6 @@ def test_pair_matches_reference(monkeypatch, src, dst):
 
     bad = _mismatches(got, expected)
     assert not bad.any(), _describe(rgb, got, expected, bad)
-
-
-@pytest.mark.parametrize(("src", "dst"), list(REFERENCE_FAST_POW_WRONG), ids=_ids(REFERENCE_FAST_POW_WRONG))
-def test_fast_pow_exception_is_still_needed(src, dst):
-    """Each pair in REFERENCE_FAST_POW_WRONG still fails against the default reference; drop it when not."""
-    rgb = colours()
-    got = _rgb(rgb, src, dst).astype(np.float64)
-    assert _mismatches(got, reference_convert(src, dst, rgb)).any()
 
 
 def test_display_reference_is_colourimetric():
@@ -338,8 +288,8 @@ def test_matrices_match_studio_config():
 
 
 # The ACEScc and BT.2020 curves in reference_convert come from colour-science,
-# which the node could also use, so the two tests below check the node against
-# the published formulas instead, written out here. ACEScc and ACEScg share
+# not from OCIO, so the two tests below also check the node against the
+# published formulas, written out here. ACEScc and ACEScg share
 # primaries, as do Rec.2020 and Rec.2020 Linear, so each conversion is the
 # curve alone.
 

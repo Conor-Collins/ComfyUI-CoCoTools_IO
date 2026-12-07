@@ -110,7 +110,13 @@ def _ocio_config():
 
 @functools.cache
 def _ocio_processor(src: str, dst: str):
-    return _ocio_config().getProcessor(src, dst).getDefaultCPUProcessor()
+    # Exact pow, log and exp. The default CPU processor approximates them (about
+    # 2.5e-5 relative error): matrix cancellation amplifies that past the test
+    # tolerance, and an encoded inf comes out finite.
+    ocio = import_reference("PyOpenColorIO")
+    flags = ocio.OptimizationFlags(ocio.OPTIMIZATION_DEFAULT & ~ocio.OPTIMIZATION_FAST_LOG_EXP_POW)
+    processor = _ocio_config().getProcessor(src, dst)
+    return processor.getOptimizedCPUProcessor(ocio.BIT_DEPTH_F32, ocio.BIT_DEPTH_F32, flags)
 
 
 def reference_convert(src: str, dst: str, rgb) -> np.ndarray:

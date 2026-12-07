@@ -46,7 +46,7 @@ git checkout beta
 
 | Node | Description |
 |------|-------------|
-| **Colorspace Converter** | Convert between colorspaces: ACES2065-1, ACEScg, ACEScct, ACEScc, sRGB, Rec.709, Display P3, Rec.2020, Adobe RGB (linear and encoded variants) |
+| **Colorspace Converter** | Convert between colorspaces: ACES2065-1, ACEScg, ACEScct, ACEScc, sRGB, Rec.709, Display P3, Rec.2020, Adobe RGB (linear and encoded variants). "Rec.709" and "Rec.2020" use the camera curves; "Rec.709 Display (Rec.1886)" and "Rec.2020 Display (Rec.1886)" use the 2.4 gamma display curve |
 | **Z Normalize** | Normalize depth maps and single-channel data to a target range |
 
 ### Scopes
@@ -99,7 +99,6 @@ To use `%filename%` or `%layer%`, connect the optional **source_path** or **laye
 
 - `torch >= 1.10.0`
 - `numpy >= 1.21.0`
-- `colour-science >= 0.4.2`
 - `Pillow >= 9.0.0`
 - `opencv-python >= 4.5.0`
 - `tifffile`
@@ -110,7 +109,6 @@ To use `%filename%` or `%layer%`, connect the optional **source_path** or **laye
 
 This project uses the following third-party libraries:
 
-- **Colour Science for Python**: Colorspace transformations. Licensed under the New BSD License.
 - **OpenColorIO**: Color space transformations. Licensed under the BSD 3-Clause License.
 
 For detailed licensing information, see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
