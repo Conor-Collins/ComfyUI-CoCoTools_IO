@@ -60,7 +60,7 @@ git checkout beta
 
 - **Multilayer EXR** — full subimage and channel group support for render passes, AOVs, and embedded layers
 - **Cryptomatte** — click-to-matte pixel picking with interactive preview canvas
-- **Batch sequences** — `####` frame patterns with configurable start/end/step and white frame placeholders for missing files
+- **Batch sequences** — `####` frame patterns with configurable start/end/step and placeholders for missing frames: magenta by default, or white, black or an error
 - **Dynamic file browser** — interactive file/folder selection for load and save nodes
 - **Format-aware saving** — per-format widgets for bit depth (8/16/32), EXR compression (zip, zips, dwaa, etc.), and JPEG/WebP quality
 - **Path tokens** — dynamic tokens in saver output paths for dates, filenames, and layer names

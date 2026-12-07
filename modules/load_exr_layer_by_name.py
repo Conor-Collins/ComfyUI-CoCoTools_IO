@@ -3,6 +3,7 @@ import os
 import torch
 import numpy as np
 import logging
+from urllib.parse import quote
 
 # Import centralized logging setup
 try:
@@ -322,7 +323,8 @@ class CryptomatteLayer(LoadExrLayerByName):
                     "forceInput": True,
                     "tooltip": "The metadata output of the EXR loader that gives 'cryptomatte'. Its manifest holds the object names, so the selected object is shown by name."
                 })
-            }
+            },
+            "hidden": {"node_id": "UNIQUE_ID"}
         }
 
     RETURN_TYPES = ("IMAGE", "MASK")
@@ -340,7 +342,8 @@ class CryptomatteLayer(LoadExrLayerByName):
         return float("NaN")  # Always execute
 
     def process_cryptomatte(self, cryptomatte: dict[str, torch.Tensor], layer_name: str,
-                            preview_image=None, x_coord: int = -1, y_coord: int = -1, metadata: str | None = None):
+                            preview_image=None, x_coord: int = -1, y_coord: int = -1, metadata: str | None = None,
+                            node_id: str | None = None):
         """
         Select a cryptomatte layer, and the matte of the object at a clicked pixel.
 
@@ -350,6 +353,7 @@ class CryptomatteLayer(LoadExrLayerByName):
             preview_image: The image to show for clicking; its first frame is shown
             x_coord, y_coord: The clicked pixel, in the cryptomatte's own pixels; -1 for no click
             metadata: The loader's metadata JSON, which names the objects; None when not connected
+            node_id: The node's id in the ComfyUI prompt, for the preview's file name; None outside ComfyUI
 
         Returns:
             The node's "ui" data and "result", (image, mask). The image [B, H, W, 3] is the first 3 channels of the
@@ -393,7 +397,7 @@ class CryptomatteLayer(LoadExrLayerByName):
             selected_pixels=[selected_pixels],
             x_coord=[x_coord],
             y_coord=[y_coord],
-            **self._build_preview_ui(preview_image, mask, selected_pixels)
+            **self._build_preview_ui(preview_image, mask, selected_pixels, node_id)
         )
         # Nodes downstream may call .view(), which a slice of a wider layer does not allow.
         return {"result": (image.contiguous(), mask), "ui": ui_data}
@@ -430,7 +434,7 @@ class CryptomatteLayer(LoadExrLayerByName):
         names = [name for name, manifest_id in manifest.items() if manifest_id == hex_id]
         return _matte(group, picked), ", ".join(names) or hex_id
 
-    def _build_preview_ui(self, preview_image, mask_output, selected_pixels):
+    def _build_preview_ui(self, preview_image, mask_output, selected_pixels, node_id):
         """Save preview image as temp file and build UI data dict for JS."""
         if preview_image is None:
             return {}
@@ -467,7 +471,9 @@ class CryptomatteLayer(LoadExrLayerByName):
 
             img = Image.fromarray(preview_np)
             temp_dir = folder_paths.get_temp_directory()
-            filename = f"cryptomatte_preview_{id(self) % 100000:05d}.png"
+            # One file per node. A node in a subgraph has colons in its id; quote() keeps different ids different.
+            name = f"object-{id(self)}" if node_id is None else quote(str(node_id), safe="")
+            filename = f"cryptomatte_preview_{name}.png"
             filepath = os.path.join(temp_dir, filename)
             img.save(filepath, compress_level=4)
 

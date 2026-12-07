@@ -248,6 +248,12 @@ app.registerExtension({
                     `/view?filename=${encodeURIComponent(preview.filename)}&type=${preview.type}&subfolder=${encodeURIComponent(preview.subfolder || "")}&rand=${Math.random()}`
                 );
                 img.src = url;
+            } else {
+                // No picture to click on; an earlier run's image that is still loading must not come back
+                this._cryptoLatestImg = null;
+                this._cryptoPreviewImg = null;
+                this._cryptoPixelSpan.textContent = "";
+                this._drawCryptoPreview();
             }
         };
     },

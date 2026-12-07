@@ -31,10 +31,10 @@ function warningsOf(output) {
     if (negative.length) {
         const lowest = Math.min(...negative.map((entry) => Number(entry.lowest)));
         const frames = negative.reduce((sum, entry) => sum + (entry.frames ?? 0), 0);
-        const value = Number.isFinite(lowest) ? Number(lowest.toPrecision(3)) : "-Inf";
-        // Short, because Nodes 2.0 puts the badge inside the node, next to the pack's name.
-        const what = frames ? `${frames} negative frame${frames === 1 ? "" : "s"}` : "negative values";
-        warnings.push(`${what}, min ${value}`);
+        const plain = lowest <= -0.001 && lowest > -1e6; // the rest has too many digits without an exponent
+        const value = !Number.isFinite(lowest) ? "-Inf" : plain ? Number(lowest.toPrecision(3)) : lowest.toExponential(2);
+        // Short ("fr": frames), because Nodes 2.0 puts the badge inside the node, next to the pack's name.
+        warnings.push(frames ? `${frames} fr, min ${value}` : `min ${value}`);
     }
     return warnings;
 }

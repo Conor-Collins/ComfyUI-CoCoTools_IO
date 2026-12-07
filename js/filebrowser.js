@@ -3,10 +3,12 @@ import { api } from "../../../scripts/api.js";
 
 // --- File Browser Modal ---
 
-async function fetchDirectory(dirPath, extensions) {
+// `start`: open a folder near `dirPath` when it cannot be opened itself
+async function fetchDirectory(dirPath, extensions, start) {
     const params = new URLSearchParams();
     if (dirPath) params.set("path", dirPath);
     if (extensions) params.set("extensions", extensions);
+    if (start) params.set("start", "1");
     const resp = await api.fetchApi(`/cocotools/browse?${params.toString()}`);
     if (!resp.ok) {
         const data = await resp.json().catch(() => ({}));
@@ -113,6 +115,16 @@ function openFileBrowser({ startPath = "", extensions = "", title = "Browse", mo
     document.body.appendChild(overlay);
 
     let currentPath = "";
+    let parentPath = "";
+    let listed = []; // what listContainer shows of currentPath
+
+    // Without a second slash after a root such as "/" or "C:\"
+    const childPath = (name) => (currentPath ? currentPath.replace(/[\\/]$/, "") + "/" + name : name);
+
+    function choose(name) {
+        onSelect(childPath(name));
+        close();
+    }
 
     function close() {
         document.body.removeChild(overlay);
@@ -129,7 +141,8 @@ function openFileBrowser({ startPath = "", extensions = "", title = "Browse", mo
         if (e.target === overlay) close();
     });
 
-    async function navigate(dirPath) {
+    // `pick`: choose the file when dirPath is one, instead of only marking it in its folder
+    async function navigate(dirPath, { start = false, pick = false } = {}) {
         errorEl.style.display = "none";
         clearChildren(listContainer);
 
@@ -139,25 +152,35 @@ function openFileBrowser({ startPath = "", extensions = "", title = "Browse", mo
         listContainer.appendChild(loading);
 
         try {
-            const data = await fetchDirectory(dirPath, extensions);
+            const data = await fetchDirectory(dirPath, extensions, start);
+            if (!overlay.isConnected) return; // closed while loading
             currentPath = data.path || "";
+            parentPath = data.parent || "";
             pathInput.value = currentPath;
             clearChildren(listContainer);
+            if (pick && mode === "file" && data.selected) {
+                choose(data.selected);
+                return;
+            }
 
             if (data.items.length === 0) {
                 const empty = document.createElement("div");
                 empty.textContent = "Empty directory";
                 empty.style.cssText = "padding:20px;text-align:center;color:#666;";
                 listContainer.appendChild(empty);
-                return;
             }
 
+            let selectedRow = null;
             for (const item of data.items) {
                 const row = document.createElement("div");
                 row.style.cssText = "padding:6px 16px;cursor:pointer;display:flex;align-items:center;gap:8px;font-size:12px;border-bottom:1px solid #222;";
 
+                const isSelected = item.type === "file" && item.name === data.selected;
+                if (isSelected) selectedRow = row;
+                const background = isSelected ? "#1e3a5f" : "none";
+                row.style.background = background;
                 row.addEventListener("mouseenter", () => { row.style.background = "#2a2a2a"; });
-                row.addEventListener("mouseleave", () => { row.style.background = "none"; });
+                row.addEventListener("mouseleave", () => { row.style.background = background; });
 
                 const icon = document.createElement("span");
                 icon.style.cssText = "font-size:14px;width:20px;text-align:center;flex-shrink:0;";
@@ -170,7 +193,7 @@ function openFileBrowser({ startPath = "", extensions = "", title = "Browse", mo
                     icon.textContent = "\uD83D\uDCC1";
                     name.style.color = "#7cb3f0";
                     row.addEventListener("click", () => {
-                        navigate(item.path || (currentPath ? currentPath + "/" + item.name : item.name));
+                        navigate(item.path || childPath(item.name));
                     });
                 } else {
                     icon.textContent = "\uD83D\uDCC4";
@@ -182,11 +205,7 @@ function openFileBrowser({ startPath = "", extensions = "", title = "Browse", mo
                     row.appendChild(sizeEl);
 
                     if (mode === "file") {
-                        row.addEventListener("click", () => {
-                            const filePath = currentPath ? currentPath + "/" + item.name : item.name;
-                            onSelect(filePath);
-                            close();
-                        });
+                        row.addEventListener("click", () => choose(item.name));
                     }
                     listContainer.appendChild(row);
                     continue;
@@ -196,27 +215,28 @@ function openFileBrowser({ startPath = "", extensions = "", title = "Browse", mo
                 row.appendChild(name);
                 listContainer.appendChild(row);
             }
+            listed = [...listContainer.childNodes];
+            selectedRow?.scrollIntoView({ block: "center" });
         } catch (err) {
-            clearChildren(listContainer);
+            // Stay in the folder that was open
+            listContainer.replaceChildren(...listed);
             errorEl.textContent = err.message;
             errorEl.style.display = "block";
         }
     }
 
     upBtn.addEventListener("click", () => {
-        if (currentPath) {
-            const parent = currentPath.replace(/[\\/][^\\/]*$/, "") || "";
-            navigate(parent);
-        }
+        navigate(parentPath);
     });
 
     pathInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
-            navigate(pathInput.value.trim());
+            // Windows' "Copy as path" puts quotes around the path
+            navigate(pathInput.value.trim().replace(/^"(.*)"$/, "$1"), { pick: true });
         }
     });
 
-    navigate(startPath);
+    navigate(startPath, { start: true });
 }
 
 // --- Sequence pattern detection ---
@@ -370,16 +390,9 @@ function pathWidgetMouse(event, pos, node) {
 
     const widget = this;
     const config = this._browseConfig;
-    const currentValue = this.value || "";
-    let startPath = "";
-    if (currentValue) {
-        const dirPart = currentValue.replace(/[\\/][^\\/]*$/, "");
-        if (dirPart && dirPart !== currentValue) startPath = dirPart;
-        else startPath = currentValue;
-    }
 
     openFileBrowser({
-        startPath,
+        startPath: this.value || "",
         extensions: config.extensions,
         title: config.mode === "directory" ? "Select Folder" : "Select File",
         mode: config.mode,

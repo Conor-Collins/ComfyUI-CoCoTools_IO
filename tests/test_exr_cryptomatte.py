@@ -95,7 +95,8 @@ def _warnings(caplog):
 def test_inputs_and_outputs_only_gain_metadata_last():
     node = import_pack("modules.load_exr_layer_by_name").CryptomatteLayer
     inputs = node.INPUT_TYPES()
-    assert list(inputs) == ["required", "optional"]
+    assert list(inputs) == ["required", "optional", "hidden"]
+    assert inputs["hidden"] == {"node_id": "UNIQUE_ID"}  # no widget and no socket
     assert list(inputs["required"]) == ["cryptomatte", "layer_name"]
     assert list(inputs["optional"]) == ["preview_image", "x_coord", "y_coord", "metadata"]
     assert inputs["required"]["cryptomatte"] == ("CRYPTOMATTE",)
@@ -490,6 +491,25 @@ def test_ui_data_has_the_same_lists_on_every_run(tmp_path):
     assert {tuple(ui) for ui in runs} == {tuple(runs[0])}
     assert all(isinstance(value, list) for ui in runs for value in ui.values())
     json.dumps(runs)
+
+
+def test_every_node_has_its_own_preview_file(tmp_path):
+    """The ids are those of a plain node, of nodes in subgraphs, and of nodes that a node expanded into."""
+    loaded = _load(crypto_object_exr(tmp_path))
+    node = import_pack("modules.load_exr_layer_by_name").CryptomatteLayer()
+
+    def filename(node, **inputs):
+        ui = node.process_cryptomatte(loaded.cryptomatte, GROUP, preview_image=torch.zeros(1, 48, 64, 3), **inputs)["ui"]
+        assert _preview_pixels(ui).shape == (48, 64, 3)
+        return ui["preview_image"][0]["filename"]
+
+    ids = ["7", "12:7", "12_7", "12.7", "1:27", "12:3:7", "12.0.0.a/b\\c"]
+    names = [filename(node, node_id=node_id) for node_id in ids]
+    assert names[0] == "cryptomatte_preview_7.png"
+    assert len(set(names)) == len(ids)
+    assert not set('<>:"/\\|?*') & set("".join(names))
+    other = type(node)()
+    assert filename(node) not in (*names, filename(other))  # plain Python calls, without an id
 
 
 @pytest.mark.parametrize(("x", "y"), [(-1, -1), (10, 7), (500, 3)])
