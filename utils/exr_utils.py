@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
@@ -27,7 +28,16 @@ from .exr_layers import ALPHA_CHANNEL_NAMES, group_channels, short_channel_name
 from .preview_utils import generate_preview_for_comfyui
 
 try:
-    from .exr_read import DEFAULT_WINDOW_MODE, Part, PlacedExr, Window, frame_window, place, read_placed
+    from .exr_read import (
+        DEFAULT_WINDOW_MODE,
+        Part,
+        Window,
+        frame_window,
+        place,
+        read_part,
+        read_parts,
+        read_placed,
+    )
 
     OIIO_AVAILABLE = True
 except ImportError:
@@ -46,7 +56,11 @@ VECTOR_TRIPLES = (("X", "Y", "Z"), ("x", "y", "z"))
 
 
 class ImageSource(NamedTuple):
-    """Where the ``image`` output comes from: 1 to 3 channels, None where a cryptomatte level lacks one."""
+    """Where the ``image`` output comes from: 1 to 3 channels, None where a cryptomatte level lacks one.
+
+    ``part`` also gives ``alpha``. The channels are all in it, except that a
+    cryptomatte's can be spread over several parts.
+    """
 
     part: int
     channels: tuple[ChannelRef | None, ...]
@@ -74,9 +88,13 @@ def load_exr(path, normalize: bool = False, window: str | Window = DEFAULT_WINDO
     pixels, also those the frame cuts off; see ``_normalized``.
     """
     ExrProcessor.check_oiio_availability()
-    exr = read_placed(path, "data+display" if normalize else window)
-    parts = exr.parts
-    frame = window if isinstance(window, Window) else frame_window(parts, window)
+    if normalize:  # planes over each part's data window, placed after scaling
+        parts = read_parts(path)
+        frame = window if isinstance(window, Window) else frame_window(parts, window)
+        planes = {(part.index, name): data for part in parts for name, data in read_part(path, part).items()}
+    else:
+        exr = read_placed(path, window)
+        parts, frame, planes = exr.parts, exr.window, exr.planes
 
     cryptomattes = _find_cryptomattes(parts, path)
     claimed = claimed_channels(cryptomattes)
@@ -84,30 +102,31 @@ def load_exr(path, normalize: bool = False, window: str | Window = DEFAULT_WINDO
     layer_refs = {key: tuple((layer.part, name) for name in layer.channels) for key, layer in grouped.items()}
     source = _image_source(parts, layer_refs, cryptomattes)
 
-    def plane(ref: ChannelRef | None) -> np.ndarray:
-        """One channel in the frame; zeros for a channel a cryptomatte level lacks."""
+    def plane(ref: ChannelRef | None, data: np.ndarray | None = None) -> np.ndarray:
+        """One channel in the frame, ``data`` in place of its stored values if given.
+
+        Zeros for None, a channel a cryptomatte level lacks.
+        """
         if ref is None:
             return np.zeros((frame.height, frame.width), np.float32)
-        stored = exr.planes[ref]
-        return stored if exr.window == frame else place(stored, exr.window, frame)
+        data = planes[ref] if data is None else data
+        return place(data, parts[ref[0]].data_window, frame) if normalize else data
 
-    def output_planes(refs: Sequence[ChannelRef | None], names: Sequence[str]) -> list[np.ndarray]:
-        """One output's channels in the frame, normalised as ``names`` if asked. Cryptomattes never are."""
-        if not normalize or not claimed.isdisjoint(refs):
-            return [plane(ref) for ref in refs]
-        scaled = _normalized([_data_pixels(exr, ref) for ref in refs], names, max_abs_vectors=len(parts) == 1)
-        return [place(pixels, parts[refs[0][0]].data_window, frame) for pixels in scaled]
-
-    image = _image(output_planes(source.channels, "RGB"[: len(source.channels)]), path)
+    if normalize and claimed.isdisjoint(source.channels):  # cryptomattes are never normalised
+        scaled = _scale([planes[ref] for ref in source.channels], range(len(source.channels)), _min_max)
+        image = _image([plane(ref, data) for ref, data in zip(source.channels, scaled)], path)
+    else:
+        image = _image([plane(ref) for ref in source.channels], path)
     alpha = _alpha(parts[source.part], plane, frame, normalize, path)
 
     layers = {}
     for key, refs in layer_refs.items():
-        planes = output_planes(refs, [short_channel_name(name) for _, name in refs])
+        data = [planes.pop(ref) for ref in refs]  # in no other output: popped, so the file is not held twice
+        if normalize:
+            data = _normalized(data, key, parts[grouped[key].part], grouped[key].channels)
+        channels = [plane(ref, values) for ref, values in zip(refs, data)]
         # np.stack gives int64 for uint channels, float32 for half and float, float64 (exact for both) for a mix.
-        layers[key] = torch.from_numpy((planes[0] if len(planes) == 1 else np.stack(planes, -1))[None])
-        for ref in refs:  # in no other output: free it, so the file is not held twice
-            del exr.planes[ref]
+        layers[key] = torch.from_numpy((channels[0] if len(channels) == 1 else np.stack(channels, -1))[None])
     cryptomatte = {
         key: torch.from_numpy(np.stack([plane(ref) for ref in refs], -1)[None])
         for found in cryptomattes.values()
@@ -138,6 +157,7 @@ def load_exr(path, normalize: bool = False, window: str | Window = DEFAULT_WINDO
             "image_source": {
                 "part": source.part,
                 "channels": [ref and ref[1] for ref in source.channels],
+                "channel_parts": [ref and ref[0] for ref in source.channels],
                 "rule": source.rule,
             },
             "cryptomatte": {name: _cryptomatte_metadata(found) for name, found in cryptomattes.items()},
@@ -150,9 +170,19 @@ def _find_cryptomattes(parts: Sequence[Part], path) -> dict[str, Cryptomatte]:
 
     A cryptomatte tensor is float32, which cannot hold a uint channel's
     values, so a uint channel stays in ``layers``, where it is exact int64.
+    Raises ValueError when two types need the same output key (``Id`` and
+    ``Id_layer_group``): one would replace the other.
     """
     headers = [(part.name, [c.name for c in part.channels if c.type != "uint"], part.attributes) for part in parts]
     found = find_cryptomattes(headers, path)
+    owners: dict[str, str] = {}
+    for type_name, cryptomatte in found.items():
+        for key in cryptomatte.entries():
+            if owners.setdefault(key, type_name) != type_name:
+                raise ValueError(
+                    f"{path}: cryptomatte types {owners[key]!r} and {type_name!r} both need the output key {key!r}; "
+                    "rename one of them"
+                )
     uint = []
     for name in (c.name for part in parts for c in part.channels if c.type == "uint"):
         layer, _, suffix = name.rpartition(".")
@@ -215,13 +245,6 @@ def _alpha(part: Part, plane, frame: Window, normalize: bool, path) -> torch.Ten
 # ---------------------------------------------------------------- normalize
 
 
-def _data_pixels(exr: PlacedExr, ref: ChannelRef) -> np.ndarray:
-    """A channel's data-window pixels: a view into its plane, whose frame must hold the whole data window."""
-    data = exr.parts[ref[0]].data_window
-    top, left = data.y - exr.window.y, data.x - exr.window.x
-    return exr.planes[ref][top : top + data.height, left : left + data.width]
-
-
 def _min_max(planes: Sequence[np.ndarray]) -> list[np.ndarray]:
     """The planes scaled together to 0-1; unchanged when they are constant or hold a NaN, as in 0.4.2."""
     low = np.min([plane.min() for plane in planes])
@@ -235,33 +258,52 @@ def _max_abs(planes: Sequence[np.ndarray]) -> list[np.ndarray]:
     return [plane / largest for plane in planes] if largest > 0 else list(planes)
 
 
-def _normalized(planes: Sequence[np.ndarray], names: Sequence[str], max_abs_vectors: bool) -> list[np.ndarray]:
-    """One layer's data-window planes after ``normalize``, which keeps what 0.4.2 did to each layer it had.
+def _clamp(planes: Sequence[np.ndarray]) -> list[np.ndarray]:
+    return [plane.clip(0, 1) for plane in planes]
 
-    RGB or XYZ (or else the first three channels) are min-max scaled together.
-    Alpha next to other channels is clamped to 0-1. Channels 0.4.2 dropped (a
-    ``Z`` after RGBA, say) are each scaled alone, so they do not change the
-    others. With ``max_abs_vectors`` (single-part files, as in 0.4.2) XYZ is
-    divided by its largest absolute value instead. uint channels are IDs: never touched.
-    """
+
+def _scale(planes: Sequence[np.ndarray], together: Sequence[int], how) -> list[np.ndarray]:
+    """``planes`` with those at ``together`` put through ``how`` as one. uint planes are IDs: never touched."""
     out = list(planes)
-    rest = [index for index, plane in enumerate(planes) if plane.dtype.kind == "f"]
-    with np.errstate(all="ignore"):  # Inf in the file gives NaN here, as it did in torch
-        if len(names) > 1:
-            for index in [index for index in rest if names[index] in ALPHA_CHANNEL_NAMES]:
-                out[index] = planes[index].clip(0, 1)
-                rest.remove(index)
-        main, scale = rest[:3], _min_max
-        for triple in (*COLOUR_TRIPLES, *VECTOR_TRIPLES):
-            members = [index for index in rest if names[index] in triple]
-            if len(members) == 3:
-                main = members
-                scale = _max_abs if max_abs_vectors and triple in VECTOR_TRIPLES else _min_max
+    together = [index for index in together if planes[index].dtype.kind == "f"]
+    if together:
+        with np.errstate(all="ignore"):  # Inf in the file gives NaN here, as it did in torch
+            for index, plane in zip(together, how([planes[index] for index in together])):
+                out[index] = plane
+    return out
+
+
+def _normalized(planes: Sequence[np.ndarray], key: str, part: Part, channels: Sequence[str]) -> list[np.ndarray]:
+    """One layer's data-window planes after ``normalize``: what 0.4.2 gave for the same channels.
+
+    0.4.2 scaled channels in two ways. Where it did both, the one for this key counts.
+
+    - Prefix groups of part 0 (``N.X``, ``N.Y``, ``N.Z`` -> ``N``), by channel
+      name: RGB min-max scaled together, XYZ divided by its largest absolute
+      value, a ``Z`` alone, else the first three channels min-max together.
+    - Any named part, under the part's name: its first three channels min-max
+      scaled together, whatever they are, and its 4th clamped to 0-1.
+
+    0.4.2 dropped every other channel. Here those layers min-max their first
+    three channels together, alpha left out; a channel past those is scaled
+    alone, and alpha is clamped to 0-1. A one-channel layer is always min-max scaled.
+    """
+    names = [short_channel_name(channel) for channel in channels]
+    prefix = channels[0].rpartition(".")[0]
+    together, how = list(range(len(names)))[:3], _min_max
+    if prefix and part.index == 0 and (key != part.name or prefix == part.name):
+        for triple in (*COLOUR_TRIPLES, *VECTOR_TRIPLES, ("Z",)):
+            if set(triple) <= set(names):
+                together = [names.index(name) for name in triple]
+                how = _max_abs if triple in VECTOR_TRIPLES else _min_max
                 break
-        for group, how in [(main, scale), *(([index], _min_max) for index in rest if index not in main)]:
-            if group:
-                for index, plane in zip(group, how([planes[index] for index in group])):
-                    out[index] = plane
+    elif part.name is None or len(names) < 3 or tuple(channels[:3]) != part.channel_names[:3]:
+        together = [index for index, name in enumerate(names) if name not in ALPHA_CHANNEL_NAMES][:3] or together
+    out = _scale(planes, together, how)
+    for index, name in enumerate(names):
+        if index not in together:
+            is_4th = part.name is not None and channels[index] in part.channel_names[3:4]
+            out = _scale(out, [index], _clamp if is_4th or name in ALPHA_CHANNEL_NAMES else _min_max)
     return out
 
 
@@ -333,15 +375,18 @@ def _cryptomatte_metadata(found: Cryptomatte) -> dict[str, Any]:
 
 
 def _json_safe(value: Any) -> Any:
-    """``value`` with OpenImageIO and numpy types turned into what JSON can hold."""
+    """``value`` as strict JSON can hold it: no OpenImageIO or numpy types.
+
+    JSON has no NaN or infinity, so those become "NaN", "Infinity" and "-Infinity".
+    """
     if isinstance(value, Mapping):
         return {str(key): _json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_json_safe(item) for item in value]
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    if isinstance(value, np.generic):
-        return value.item()
+    if isinstance(value, (np.ndarray, np.generic)):
+        return _json_safe(value.tolist())
+    if isinstance(value, float) and not math.isfinite(value):
+        return "NaN" if math.isnan(value) else "Infinity" if value > 0 else "-Infinity"
     return value if value is None or isinstance(value, (str, int, float)) else str(value)
 
 
@@ -371,6 +416,6 @@ class ExrProcessor:
         loaded = load_exr(image_path, normalize, window)
         debug_log(logger, "info", f"Loaded {len(loaded.layers)} layers: {format_layer_names(list(loaded.layers))}",
                   f"Available EXR layers: {list(loaded.layers)}, cryptomatte: {list(loaded.cryptomatte)}")
-        result = [*loaded[:-1], json.dumps(_json_safe(loaded.metadata))]
+        result = [*loaded[:-1], json.dumps(_json_safe(loaded.metadata), allow_nan=False)]
         preview = generate_preview_for_comfyui(loaded.image, image_path, is_sequence=False, frame_index=0)
         return {"ui": {"images": preview}, "result": result} if preview else result

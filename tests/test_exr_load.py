@@ -69,13 +69,23 @@ def _path(name, tmp_path):
     return EXR_FIXTURES[name](tmp_path) if name in EXR_FIXTURES else REPO_ROOT / name
 
 
+def _strict_json(text):
+    """Parse as a browser's JSON.parse does, which takes no NaN or Infinity."""
+
+    def refuse(constant):
+        raise ValueError(f"not JSON: {constant}")
+
+    return json.loads(text, parse_constant=refuse)
+
+
 def _load(path, normalize=False, **inputs):
-    """LoadExr's outputs by name, with the metadata parsed."""
+    """LoadExr's outputs by name, with the metadata parsed (its text is kept as ``metadata_json``)."""
     outputs = node_outputs(import_pack("modules.load_exr").LoadExr().load_image(str(path), normalize, **inputs))
     names = ("image", "alpha", "cryptomatte", "layers", "layer_names", "raw", "metadata")
     loaded = SimpleNamespace(**dict(zip(names, outputs, strict=True)))
     assert isinstance(loaded.metadata, str)
-    loaded.metadata = json.loads(loaded.metadata)
+    loaded.metadata_json = loaded.metadata
+    loaded.metadata = _strict_json(loaded.metadata)
     return loaded
 
 
@@ -109,6 +119,11 @@ def _reference(path, mode="display"):
             pixels = (as_uint if pixel_type == "uint" else as_float)[..., k]
             planes[index, name] = _in_frame(pixels, part["data_window"], _frame(header, mode))
     return planes
+
+
+def _image_source(part, channels, rule):
+    """``metadata.image_source`` when every channel is in one part."""
+    return {"part": part, "channels": list(channels), "channel_parts": [part] * len(channels), "rule": rule}
 
 
 def _assert_same(actual, expected, what):
@@ -171,7 +186,7 @@ def test_image_and_alpha_are_the_source_parts_planes(tmp_path, name, mode):
     path = _path(name, tmp_path)
     loaded = _load(path, window=mode)
     part, channels, rule = FILES[name]
-    assert loaded.metadata["image_source"] == {"part": part, "channels": list(channels), "rule": rule}
+    assert loaded.metadata["image_source"] == _image_source(part, channels, rule)
     header, reference = read_exr_header(path), _reference(path, mode)
     planes = [reference[part, channel] for channel in channels]
     expected = np.stack(planes * 3 if len(planes) == 1 else planes, -1).astype(np.float32)
@@ -220,6 +235,28 @@ def test_layer_info_meets_load_exr_layer_by_names_contract(tmp_path, name, mode)
         channels = info[key]["channels"]
         assert len(channels) == (1 if tensor.dim() == 3 else tensor.shape[3]), key
         assert info[key]["short_names"] == [short_channel_name(channel) for channel in channels], key
+
+
+def test_metadata_is_strict_json_when_attributes_are_not_finite(tmp_path):
+    attributes = {
+        "cameraNear": float("inf"),
+        "cameraFar": -float("inf"),
+        "shutter": float("nan"),
+        "worldToCamera": ("matrix", (1.0, float("nan"), float("inf"), *[0.0] * 13)),
+        "center": ("vector", (0.5, -float("inf"), float("nan"))),
+    }
+    path = write_exr(tmp_path / "attributes.exr", ExrPart(special_values("float"), attributes=attributes))
+    found = _load(path).metadata["subimages"][0]["extra_attributes"]  # _load parses strictly
+    assert (found["cameraNear"], found["cameraFar"], found["shutter"]) == ("Infinity", "-Infinity", "NaN")
+    assert found["worldToCamera"] == [1.0, "NaN", "Infinity", *[0.0] * 13]
+    assert found["center"] == [0.5, "-Infinity", "NaN"]
+
+
+def test_json_safe_reaches_into_numpy_values():
+    """For header types OpenImageIO reads but does not write, such as double."""
+    json_safe = import_pack("utils.exr_utils")._json_safe
+    values = {"array": np.array([[1.5, np.nan], [np.inf, -np.inf]]), "double": np.float64("-inf"), "id": np.uint32(7)}
+    assert json_safe(values) == {"array": [[1.5, "NaN"], ["Infinity", "-Infinity"]], "double": "-Infinity", "id": 7}
 
 
 # ---------------------------------------------------------------- the node
@@ -308,6 +345,19 @@ def test_e1_every_channel_is_reachable_by_key_and_short_name(tmp_path, name, cou
             selected = f"{channel['layer']}.{channel['name'].rpartition('.')[2]}"
             key, index = resolve_layer_name(loaded.layers, short_names, selected)
             _assert_same(_channel(loaded.layers[key], index), reference[part["index"], channel["name"]], selected)
+
+
+@pytest.mark.parametrize("name", sorted(FILES))
+def test_load_exr_layer_by_name_reads_every_channel_from_the_real_outputs(tmp_path, name):
+    """LoadExr's ``layers`` and ``metadata`` wired into LoadExrLayerByName, as in a workflow."""
+    LoadExrLayerByName = import_pack("modules.load_exr_layer_by_name").LoadExrLayerByName
+    path = _path(name, tmp_path)
+    loaded, reference = _load(path), _reference(path)
+    for key, info in loaded.metadata["layer_info"].items():
+        for channel, short_name in zip(info["channels"], info["short_names"], strict=True):
+            selected = f"{key}.{short_name}"
+            _, mask = LoadExrLayerByName().process_layer(loaded.layers, selected, metadata=loaded.metadata_json)
+            assert_bit_exact(mask[0], reference[info["part"], channel].astype(np.float32), selected)
 
 
 def test_e1_parts_keep_their_channels(tmp_path):
@@ -423,7 +473,7 @@ def test_image_source_rules(tmp_path, parts, source, image):
     path = _parts_exr(tmp_path, *parts)
     loaded, reference = _load(path), _reference(path)
     part, channels, rule = source
-    assert loaded.metadata["image_source"] == {"part": part, "channels": list(channels), "rule": rule}
+    assert loaded.metadata["image_source"] == _image_source(part, channels, rule)
     zeros = np.zeros((48, 64), np.float32)
     expected = np.stack([zeros if channel is ZERO else reference[part, channel] for channel in image], -1)
     assert_bit_exact(loaded.image[0], expected, "image")
@@ -450,6 +500,25 @@ def test_cryptomatte_without_preview_gives_its_first_level_as_image(tmp_path):
     assert_bit_exact(loaded.cryptomatte["CryptoObject00"][0], values, "CryptoObject00")
     assert_bit_exact(loaded.image[0], values[..., :3], "image")
     assert loaded.metadata["image_source"]["channels"] == [f"CryptoObject00.{c}" for c in RGB]
+
+
+def test_image_source_records_each_channels_part(tmp_path):
+    """A cryptomatte preview can be split over parts. ``part`` holds the file's first channel and gives alpha."""
+    attributes = {"cryptomatte/abc/name": "Id"}
+    path = write_exr(
+        tmp_path / "split.exr",
+        ExrPart(pattern_values(1), ("Id.G",), "float", name="a", attributes=attributes),
+        ExrPart(pattern_values(2) + 100, ("Id.R", "Id.B"), "float", name="b"),
+    )
+    loaded, reference = _load(path), _reference(path)
+    assert loaded.metadata["image_source"] == {
+        "part": 0,
+        "channels": ["Id.R", "Id.G", "Id.B"],
+        "channel_parts": [1, 0, 1],
+        "rule": "first_layer",
+    }
+    expected = np.stack([reference[1, "Id.R"], reference[0, "Id.G"], reference[1, "Id.B"]], -1)
+    assert_bit_exact(loaded.image[0], expected, "image")
 
 
 # ---------------------------------------------------------------- integers
@@ -527,6 +596,14 @@ def test_cryptomatte_spanning_parts_with_a_gap_and_a_sidecar_manifest(tmp_path):
     assert list(loaded.layers) == ["beauty"]
 
 
+def test_cryptomatte_types_that_need_the_same_key_raise(tmp_path):
+    attributes = {"cryptomatte/a/name": "Id", "cryptomatte/b/name": "Id_layer_group"}
+    channels = ("Id00.R", "Id00.G", "Id_layer_group.R", "Id_layer_group.G", "Id_layer_group.B")
+    path = write_exr(tmp_path / "clash.exr", ExrPart(pattern_values(5), channels, "float", attributes=attributes))
+    with pytest.raises(ValueError, match="'Id' and 'Id_layer_group' both need the output key 'Id_layer_group'"):
+        _load(path)
+
+
 def test_uint_cryptomatte_channels_stay_exact_in_the_layers(tmp_path, caplog):
     """float32 would round them, so they are int64 layers, and the cryptomatte reads them as missing."""
     ids = object_ids()[..., None]
@@ -579,19 +656,122 @@ def test_normalize_leaves_cryptomattes_and_integers_alone(tmp_path):
     assert (mixed["Z"].min(), mixed["Z"].max()) == (0, 1)
 
 
-def test_normalize_scales_each_layer_as_0_4_2_did(tmp_path):
-    channels = ("N.X", "N.Y", "N.Z", "c.R", "c.G", "c.B", "c.A", "c.Z", "uv.u", "uv.v")
-    values = pattern_values(len(channels)) - 25
-    values[..., 6] = np.linspace(-1, 2, 48 * 64, dtype=np.float32).reshape(48, 64)
-    single = _load(write_exr(tmp_path / "single.exr", ExrPart(values, channels, "float")), normalize=True)
-    vectors, colour, alpha, depth, uv = np.split(values, (3, 6, 7, 8), axis=-1)
-    # Vectors keep their sign and relative length; a Z after RGBA does not change the RGB range.
-    assert_bit_exact(single.layers["N"][0], vectors / np.abs(vectors).max(), "N")
-    assert_bit_exact(single.layers["c"][0], np.dstack([_min_max(colour), alpha.clip(0, 1), _min_max(depth)]), "c")
-    assert_bit_exact(single.layers["uv"][0], _min_max(uv), "uv")
-    parts = [ExrPart(vectors, channels[:3], "float", name="N"), ExrPart(uv, channels[8:], "float", name="uv")]
-    multi = _load(write_exr(tmp_path / "multi.exr", *parts), normalize=True)
-    assert_bit_exact(multi.layers["N"][0], _min_max(vectors), "N in a multipart file")
+def test_normalize_does_not_allocate_the_space_between_the_windows(tmp_path):
+    """A data window far from the display window: their union would be 596 GiB."""
+    part = ExrPart(pattern_values(4, 6, 7), RGBA, "float", origin=(400000, 400000), display_window=(0, 0, 64, 48))
+    loaded = _load(write_exr(tmp_path / "far.exr", part), normalize=True)
+    assert loaded.image.shape == (1, 48, 64, 3)
+    assert not loaded.image.any()
+    assert not loaded.alpha.any()
+
+
+def _max_abs(values):
+    return values / np.abs(values).max()
+
+
+def _clamp(values):
+    return values.clip(0, 1)
+
+
+def _dotted(layer, *shorts):
+    return tuple(f"{layer}.{short}" for short in shorts)
+
+
+# (part name, channels) per part; _normalize_layout gives the values.
+NORMALIZE_LAYOUTS = {
+    "part 0 groups": (
+        ("main", (*RGBA, *_dotted("N", *"XYZ"), *_dotted("motion", *"xyzw"))),
+        ("geo", (*_dotted("N", *"XYZW"), *_dotted("P", *"XYZ"))),
+    ),
+    "part names": (
+        ("normals", _dotted("N", *"XYZW")),
+        ("P", _dotted("P", *"XYZ")),
+        ("rgbz", ("R", "G", "B", "Z")),
+        ("five", _dotted("five", "one", "six", "ten", "two", "zip")),
+    ),
+    "part 0 named as its group": (("N", _dotted("N", *"XYZW")), ("uv", _dotted("uv", *"uv"))),
+    "single part": (
+        (
+            None,
+            (
+                *_dotted("N", *"XYZ"),
+                *_dotted("c", *"RGBAZ"),
+                *_dotted("uv", *"uv"),
+                *_dotted("data", "one", "six", "ten", "two"),
+            ),
+        ),
+    ),
+    "unnamed part": ((None, _dotted("data", "one", "six", "ten", "two")),),
+    "dropped by 0.4.2": (
+        ("first", ("R", "G", "B")),
+        ("later", (*_dotted("N", *"XYZ"), *_dotted("data", "one", "six", "ten", "two"))),
+        ("lum", _dotted("lum", "Y", "A")),
+    ),
+}
+
+# (layout, layer, channels, what normalize does to them, 0.4.2's key for them, sha256 of the values 0.4.2 gave).
+# The digests are from running the 0.4.2 release (f456539) on these files; None where 0.4.2 dropped the channels.
+NORMALIZED = [
+    ("part 0 groups", "main", "RGB", _min_max, "main", "afa719c73d656aba"),
+    ("part 0 groups", "main", "A", _clamp, "main_alpha", "8691132eeaea978f"),
+    ("part 0 groups", "main.N", "XYZ", _max_abs, "N", "e19e66acc906ea00"),
+    ("part 0 groups", "main.motion", "xyz", _max_abs, "motion", "b4954bcf4eb62edd"),
+    ("part 0 groups", "main.motion", "w", _min_max, None, None),
+    ("part 0 groups", "geo.N", "XYZ", _min_max, "geo", "c70d192b81562038"),
+    ("part 0 groups", "geo.N", "W", _clamp, "geo_alpha", "90e7215d60f9e665"),
+    ("part 0 groups", "geo.P", "XYZ", _min_max, None, None),
+    ("part names", "normals", "XYZ", _min_max, "normals", "afa719c73d656aba"),
+    ("part names", "normals", "W", _clamp, "normals_alpha", "8691132eeaea978f"),
+    ("part names", "P", "XYZ", _min_max, "P", "c70d192b81562038"),
+    ("part names", "rgbz", "RGB", _min_max, "rgbz", "fbb782b4cd75d121"),
+    ("part names", "rgbz", "Z", _clamp, "rgbz_alpha", "a4166ad53a63d96f"),
+    ("part names", "five", ("one", "six", "ten"), _min_max, "five", "4d93467c794594a9"),
+    ("part names", "five", ("two",), _clamp, "five_alpha", "635afddb5b5b4e8b"),
+    ("part names", "five", ("zip",), _min_max, None, None),
+    ("part 0 named as its group", "N", "XYZ", _max_abs, "N", "7d14103aec7dee8b"),
+    ("part 0 named as its group", "N", "W", _clamp, "N_alpha", "8691132eeaea978f"),
+    ("part 0 named as its group", "uv", "uv", _min_max, None, None),
+    ("single part", "N", "XYZ", _max_abs, "N", "7d14103aec7dee8b"),
+    ("single part", "c", "RGB", _min_max, "c", "d9022f991418b09b"),
+    ("single part", "c", "A", _clamp, "c_alpha", "8ec9090d445f9958"),
+    ("single part", "c", "Z", _min_max, None, None),
+    ("single part", "uv", "uv", _min_max, "uv", "e895e0f7abb17727"),
+    ("single part", "data", ("one", "six", "ten"), _min_max, "data", "3b5bddd52d6ba4af"),
+    ("single part", "data", ("two",), _min_max, None, None),
+    ("unnamed part", "data", ("one", "six", "ten"), _min_max, "data", "afa719c73d656aba"),
+    ("unnamed part", "data", ("two",), _min_max, None, None),
+    ("dropped by 0.4.2", "later.data", ("one", "six", "ten"), _min_max, None, None),
+    ("dropped by 0.4.2", "later.data", ("two",), _min_max, None, None),
+    ("dropped by 0.4.2", "lum", "Y", _min_max, None, None),
+    ("dropped by 0.4.2", "lum", "A", _clamp, None, None),
+]
+
+
+def _normalize_layout(directory, layout):
+    """Every channel has its own range, and each reaches below 0 and into 0-1."""
+    ramp = pattern_values(1)[..., 0]
+    parts = []
+    for index, (name, channels) in enumerate(NORMALIZE_LAYOUTS[layout]):
+        planes = [(ramp * (k + index + 2) - 0.5) * (-1) ** k for k in range(len(channels))]
+        parts.append(ExrPart(np.stack(planes, -1).astype(np.float32), channels, "float", name=name))
+    return write_exr(directory / "layout.exr", *parts)
+
+
+@pytest.mark.parametrize(
+    ("layout", "key", "channels", "scale", "old_key", "digest"),
+    NORMALIZED,
+    ids=[f"{layout}-{key}.{''.join(channels)}" for layout, key, channels, *_ in NORMALIZED],
+)
+def test_normalize_gives_each_layer_what_0_4_2_gave(tmp_path, layout, key, channels, scale, old_key, digest):
+    path = _normalize_layout(tmp_path, layout)
+    loaded, reference = _load(path, normalize=True), _reference(path)
+    info = loaded.metadata["layer_info"][key]
+    indices = [info["short_names"].index(channel) for channel in channels]
+    actual = np.stack([_channel(loaded.layers[key], index).numpy() for index in indices], -1)
+    stored = np.stack([reference[info["part"], info["channels"][index]] for index in indices], -1)
+    assert_bit_exact(actual, scale(stored), f"{key} {channels}")
+    if digest:
+        assert hashlib.sha256(actual.tobytes()).hexdigest().startswith(digest), f"0.4.2's {old_key}"
 
 
 # ---------------------------------------------------------------- what the sequence loader uses
