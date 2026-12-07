@@ -39,6 +39,10 @@ Everything below is importable from ``harness``:
   ``LOSSLESS_COMPRESSIONS`` list what OpenEXR writes.
 - ``assert_bit_exact(actual, expected)`` compares float32 bits and says where
   they differ.
+- The scopes (harness/scopes.py, imported as ``harness.scopes``): ``draw_scope``
+  runs js/vectorscope.js or js/histogram.js in Node.js on a node's ``ui`` output
+  and returns what it draws. Without Node.js it skips or fails like a missing
+  reference library.
 - ``import_reference("PyOpenColorIO")`` (or ``"OpenImageIO"``, or ``"colour"``
   for colour-science) from inside a test or fixture: it skips when the library
   is missing, and fails instead when COCOTOOLS_REQUIRE_REFS is set. Use it

@@ -39,7 +39,7 @@ class HistogramNode(io.ComfyNode):
     @classmethod
     def execute(cls, image, num_bins=256) -> io.NodeOutput:
         try:
-            frame = image[0].cpu().numpy()
+            frame = image[0].float().cpu().numpy()
             height, width, channels = frame.shape
             original_channels = channels
 
@@ -48,11 +48,20 @@ class HistogramNode(io.ComfyNode):
                 frame = np.repeat(frame, 3 // channels + 1, axis=2)[:, :, :3]
                 channels = 3
 
-            data_min = float(frame.min())
-            data_max = float(frame.max())
+            # NaN and infinity fit in no bin, and JSON has no such numbers.
+            finite_values = _finite(frame)
+            if finite_values.size:
+                data_min = float(finite_values.min())
+                data_max = float(finite_values.max())
+                data_range = [round(data_min, 6), round(data_max, 6)]
+            else:
+                data_min, data_max = 0.0, 1.0
+                data_range = None
             bin_range = (min(data_min, 0.0), max(data_max, 1.0))
 
-            bit_depth = _estimate_bit_depth(frame)
+            # Integer files hold only values from 0 to 1.
+            is_integer_range = finite_values.size == frame.size and data_min >= 0.0 and data_max <= 1.0
+            bit_depth = _estimate_bit_depth(frame) if is_integer_range else 32
 
             result = {
                 "image_info": {
@@ -60,7 +69,7 @@ class HistogramNode(io.ComfyNode):
                     "height": height,
                     "channels": original_channels,
                     "batch_size": int(image.shape[0]),
-                    "data_range": [round(data_min, 6), round(data_max, 6)],
+                    "data_range": data_range,
                     "bit_depth": bit_depth,
                 }
             }
@@ -71,18 +80,21 @@ class HistogramNode(io.ComfyNode):
 
             stats = {}
             for i, name in enumerate(channel_names):
-                ch = frame[:, :, i].ravel()
-                counts, bin_edges = np.histogram(ch, bins=num_bins, range=bin_range)
+                ch = _finite(frame[:, :, i])
+                counts, bin_edges = _bin_counts(ch, num_bins, bin_range)
                 result[name] = counts.tolist()
-                stats[name] = _compute_channel_stats(ch)
+                stats[name] = _compute_channel_stats(ch, height * width)
 
             result["bins"] = [round(float(b), 6) for b in bin_edges]
 
-            lum = 0.2126 * frame[:, :, 0] + 0.7152 * frame[:, :, 1] + 0.0722 * frame[:, :, 2]
-            lum_flat = lum.ravel()
-            lum_counts, _ = np.histogram(lum_flat, bins=num_bins, range=bin_range)
+            # The weights add up to 1, so a luminance outside the data's range is a rounding error,
+            # and would fall out of the last bin.
+            rgb = frame[:, :, :3]
+            rgb = rgb[np.isfinite(rgb).all(axis=2)].astype(np.float64)
+            lum = (rgb @ (0.2126, 0.7152, 0.0722)).clip(data_min, data_max).astype(np.float32)
+            lum_counts, _ = _bin_counts(lum, num_bins, bin_range)
             result["luminance"] = lum_counts.tolist()
-            stats["luminance"] = _compute_channel_stats(lum_flat)
+            stats["luminance"] = _compute_channel_stats(lum, height * width)
 
             if channels < 4:
                 result["alpha"] = None
@@ -102,6 +114,18 @@ class HistogramNode(io.ComfyNode):
     @classmethod
     def fingerprint_inputs(cls, **kwargs):
         return float("NaN")
+
+
+def _finite(values):
+    """The values that are not NaN or infinity, as a flat array."""
+    return values[np.isfinite(values)]
+
+
+def _bin_counts(values, num_bins, bin_range):
+    """np.histogram, also for a range too wide for the differences between float32 values."""
+    if bin_range[1] - bin_range[0] > float(np.finfo(np.float32).max):
+        values = values.astype(np.float64)
+    return np.histogram(values, bins=num_bins, range=bin_range)
 
 
 def _estimate_bit_depth(frame):
@@ -125,15 +149,23 @@ def _estimate_bit_depth(frame):
     # Check 16-bit: values should be multiples of 1/65535
     scaled_16 = flat * 65535.0
     residuals_16 = np.abs(scaled_16 - np.round(scaled_16))
-    if np.max(residuals_16) < 0.5:
+    if np.max(residuals_16) < 0.01:
         return 16
 
     return 32
 
 
-def _compute_channel_stats(channel_data):
-    """Compute statistics for a single channel."""
-    total_pixels = len(channel_data)
+def _compute_channel_stats(channel_data, total_pixels):
+    """Statistics of a channel's finite values; None for each if there are none.
+
+    ``non_finite`` is how many of the channel's ``total_pixels`` values were left out.
+    """
+    non_finite = total_pixels - channel_data.size
+    if not channel_data.size:
+        names = ("min", "max", "mean", "median", "stddev", "p5", "p95", "clip_low", "clip_high")
+        return {**dict.fromkeys(names), "non_finite": non_finite}
+    # float32 overflows when it squares a large value.
+    channel_data = channel_data.astype(np.float64)
     return {
         "min": round(float(np.min(channel_data)), 6),
         "max": round(float(np.max(channel_data)), 6),
@@ -142,6 +174,7 @@ def _compute_channel_stats(channel_data):
         "stddev": round(float(np.std(channel_data)), 6),
         "p5": round(float(np.percentile(channel_data, 5)), 6),
         "p95": round(float(np.percentile(channel_data, 95)), 6),
-        "clip_low": round(float(np.sum(channel_data <= 0.0) / total_pixels * 100), 2),
-        "clip_high": round(float(np.sum(channel_data >= 1.0) / total_pixels * 100), 2),
+        "clip_low": round(float(np.mean(channel_data <= 0.0) * 100), 2),
+        "clip_high": round(float(np.mean(channel_data >= 1.0) * 100), 2),
+        "non_finite": non_finite,
     }

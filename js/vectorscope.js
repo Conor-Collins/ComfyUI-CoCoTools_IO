@@ -3,6 +3,19 @@ import { app } from "../../../scripts/app.js";
 const CANVAS_SIZE = 400;
 const CENTER = CANVAS_SIZE / 2;
 const RADIUS = 180;
+// Dots are drawn at their true position up to this far from the canvas edge.
+const EDGE = 4;
+
+// The scope position at the centre of the canvas, and the canvas pixels per unit.
+const LAYOUTS = {
+    // The circle is at 0.5. RGB from 0 to 1 gives Cb and Cr from -0.5 to 0.5: pure green and magenta
+    // are outside the circle, but on the canvas.
+    "YCbCr": { x: 0, y: 0, scale: 2 * RADIUS },
+    // The circle is at saturation 1.
+    "HSV": { x: 0, y: 0, scale: RADIUS },
+    // Fits x from 0 to 0.8 and y from 0 to 0.9, which is every colour the eye can see.
+    "CIE xy": { x: 0.4, y: 0.45, scale: 400 },
+};
 
 const COLORS = {
     bg: "#1a1a1a",
@@ -11,6 +24,7 @@ const COLORS = {
     text: "#cccccc",
     textDim: "#888888",
     dot: "rgba(255,255,255,0.05)",
+    outOfRange: "rgba(255,80,30,0.6)",
     skinTone: "rgba(255,180,100,0.6)",
     btnActive: "#4a4a4a",
     btnInactive: "#2a2a2a",
@@ -18,23 +32,32 @@ const COLORS = {
     borderInactive: "#555",
 };
 
-const YCBCR_TARGETS = [
-    { name: "R", angle: 103.5, color: "#ff4444" },
-    { name: "Y", angle: 167, color: "#ffff44" },
-    { name: "G", angle: 241, color: "#44ff44" },
-    { name: "C", angle: 283.5, color: "#44ffff" },
-    { name: "B", angle: 347, color: "#4444ff" },
-    { name: "M", angle: 61, color: "#ff44ff" },
-];
-
-const SKIN_TONE_ANGLE_DEG = 123;
-
-const SRGB_GAMUT_NORMALIZED = {
-    r: { x: (0.64 - 0.15) / 0.65, y: (0.33 - 0.05) / 0.65 },
-    g: { x: (0.30 - 0.15) / 0.65, y: (0.60 - 0.05) / 0.65 },
-    b: { x: (0.15 - 0.15) / 0.65, y: (0.06 - 0.05) / 0.65 },
-    d65: { x: (0.3127 - 0.15) / 0.65, y: (0.3290 - 0.05) / 0.65 },
+const TARGET_COLORS = {
+    R: "#ff4444",
+    Y: "#ffff44",
+    G: "#44ff44",
+    C: "#44ffff",
+    B: "#4444ff",
+    M: "#ff44ff",
 };
+
+function toCanvas([x, y], colorModel) {
+    const layout = LAYOUTS[colorModel];
+    return [CENTER + (x - layout.x) * layout.scale, CENTER - (y - layout.y) * layout.scale];
+}
+
+// Where the line from the canvas point `from` through `to` crosses the edge of the dot area,
+// or null when `to` is inside that area.
+function edgePoint(from, to) {
+    let fraction = 1;
+    for (const axis of [0, 1]) {
+        if (Math.abs(to[axis] - CENTER) > CENTER - EDGE) {
+            const limit = to[axis] < CENTER ? EDGE : CANVAS_SIZE - EDGE;
+            fraction = Math.min(fraction, (limit - from[axis]) / (to[axis] - from[axis]));
+        }
+    }
+    return fraction < 1 ? from.map((start, axis) => start + (to[axis] - start) * fraction) : null;
+}
 
 function drawGraticule(ctx) {
     ctx.strokeStyle = COLORS.graticule;
@@ -58,47 +81,68 @@ function drawGraticule(ctx) {
     ctx.stroke();
 }
 
-function drawYCbCrTargets(ctx) {
-    for (const target of YCBCR_TARGETS) {
-        const rad = (target.angle * Math.PI) / 180;
-        const dist = RADIUS * 0.75;
-        const x = CENTER + Math.cos(rad) * dist;
-        const y = CENTER - Math.sin(rad) * dist;
+function drawCIExyGrid(ctx) {
+    const colorModel = "CIE xy";
+    ctx.strokeStyle = COLORS.graticule;
+    ctx.lineWidth = 0.5;
+    ctx.fillStyle = COLORS.graticuleLabel;
+    ctx.font = "9px monospace";
+    ctx.textBaseline = "middle";
 
-        ctx.strokeStyle = target.color;
+    const drawLine = function (tenths, from, to, labelX, labelY) {
+        ctx.beginPath();
+        ctx.moveTo(...toCanvas(from, colorModel));
+        ctx.lineTo(...toCanvas(to, colorModel));
+        ctx.stroke();
+        if (tenths % 2 === 0) {
+            const [x, y] = toCanvas(from, colorModel);
+            ctx.fillText((tenths / 10).toFixed(1), x + labelX, y + labelY);
+        }
+    };
+    ctx.textAlign = "center";
+    for (let i = 0; i <= 8; i++) drawLine(i, [i / 10, 0], [i / 10, 0.9], 0, 8);
+    ctx.textAlign = "right";
+    for (let i = 0; i <= 9; i++) drawLine(i, [0, i / 10], [0.8, i / 10], -4, 0);
+}
+
+function drawYCbCrTargets(ctx, guides) {
+    for (const [name, color] of Object.entries(TARGET_COLORS)) {
+        const [x, y] = toCanvas(guides[name], "YCbCr");
+
+        ctx.strokeStyle = color;
         ctx.lineWidth = 1.5;
         ctx.strokeRect(x - 4, y - 4, 8, 8);
 
-        ctx.fillStyle = target.color;
+        ctx.fillStyle = color;
         ctx.font = "10px monospace";
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        const labelDist = RADIUS * 0.9;
-        const lx = CENTER + Math.cos(rad) * labelDist;
-        const ly = CENTER - Math.sin(rad) * labelDist;
-        ctx.fillText(target.name, lx, ly);
+        const distance = Math.hypot(x - CENTER, y - CENTER);
+        const label = (distance + 14) / distance;
+        ctx.fillText(name, CENTER + (x - CENTER) * label, CENTER + (y - CENTER) * label);
     }
 }
 
-function drawSkinToneLine(ctx) {
-    const rad = (SKIN_TONE_ANGLE_DEG * Math.PI) / 180;
-    const endX = CENTER + Math.cos(rad) * RADIUS;
-    const endY = CENTER - Math.sin(rad) * RADIUS;
+function drawSkinToneLine(ctx, guides) {
+    const [x, y] = toCanvas(guides.Skin, "YCbCr");
+    const distance = Math.hypot(x - CENTER, y - CENTER);
+    const dirX = (x - CENTER) / distance;
+    const dirY = (y - CENTER) / distance;
 
     ctx.strokeStyle = COLORS.skinTone;
     ctx.lineWidth = 1;
     ctx.setLineDash([4, 4]);
     ctx.beginPath();
     ctx.moveTo(CENTER, CENTER);
-    ctx.lineTo(endX, endY);
+    ctx.lineTo(CENTER + dirX * RADIUS, CENTER + dirY * RADIUS);
     ctx.stroke();
     ctx.setLineDash([]);
 
     ctx.fillStyle = COLORS.skinTone;
     ctx.font = "9px monospace";
     ctx.textAlign = "center";
-    const labelDist = RADIUS * 0.95;
-    ctx.fillText("Skin", CENTER + Math.cos(rad) * labelDist, CENTER - Math.sin(rad) * labelDist - 8);
+    ctx.textBaseline = "middle";
+    ctx.fillText("Skin", CENTER + dirX * (RADIUS + 12), CENTER + dirY * (RADIUS + 12));
 }
 
 function drawHSVHueRing(ctx) {
@@ -114,48 +158,58 @@ function drawHSVHueRing(ctx) {
     }
 }
 
-function drawCIExyOverlays(ctx) {
-    const mapX = function (nx) { return CENTER + (nx - 0.5) * 2 * RADIUS; };
-    const mapY = function (ny) { return CENTER - (ny - 0.5) * 2 * RADIUS; };
+function drawCIExyOverlays(ctx, data) {
+    const [red, green, blue] = ["R", "G", "B"].map((name) => toCanvas(data.guides[name], "CIE xy"));
+    const white = toCanvas(data.neutral, "CIE xy");
 
     ctx.strokeStyle = "rgba(255,255,255,0.4)";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(mapX(SRGB_GAMUT_NORMALIZED.r.x), mapY(SRGB_GAMUT_NORMALIZED.r.y));
-    ctx.lineTo(mapX(SRGB_GAMUT_NORMALIZED.g.x), mapY(SRGB_GAMUT_NORMALIZED.g.y));
-    ctx.lineTo(mapX(SRGB_GAMUT_NORMALIZED.b.x), mapY(SRGB_GAMUT_NORMALIZED.b.y));
+    ctx.moveTo(...red);
+    ctx.lineTo(...green);
+    ctx.lineTo(...blue);
     ctx.closePath();
     ctx.stroke();
 
     ctx.fillStyle = "rgba(255,255,255,0.6)";
     ctx.font = "10px monospace";
     ctx.textAlign = "center";
-    ctx.fillText("R", mapX(SRGB_GAMUT_NORMALIZED.r.x), mapY(SRGB_GAMUT_NORMALIZED.r.y) + 14);
-    ctx.fillText("G", mapX(SRGB_GAMUT_NORMALIZED.g.x), mapY(SRGB_GAMUT_NORMALIZED.g.y) - 8);
-    ctx.fillText("B", mapX(SRGB_GAMUT_NORMALIZED.b.x), mapY(SRGB_GAMUT_NORMALIZED.b.y) + 14);
+    ctx.textBaseline = "middle";
+    ctx.fillText("R", red[0] + 10, red[1]);
+    ctx.fillText("G", green[0], green[1] - 10);
+    ctx.fillText("B", blue[0] - 10, blue[1]);
 
-    const d65x = mapX(SRGB_GAMUT_NORMALIZED.d65.x);
-    const d65y = mapY(SRGB_GAMUT_NORMALIZED.d65.y);
     ctx.strokeStyle = "rgba(255,255,255,0.6)";
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.moveTo(d65x - 4, d65y);
-    ctx.lineTo(d65x + 4, d65y);
-    ctx.moveTo(d65x, d65y - 4);
-    ctx.lineTo(d65x, d65y + 4);
+    ctx.moveTo(white[0] - 4, white[1]);
+    ctx.lineTo(white[0] + 4, white[1]);
+    ctx.moveTo(white[0], white[1] - 4);
+    ctx.lineTo(white[0], white[1] + 4);
     ctx.stroke();
-    ctx.fillText("D65", d65x + 16, d65y - 4);
+    ctx.fillText("D65", white[0] + 16, white[1] - 8);
 }
 
-function mapScatterPoint(x, y, colorModel) {
-    if (colorModel === "YCbCr") {
-        return [CENTER + x * 2 * RADIUS, CENTER + y * 2 * RADIUS];
-    } else if (colorModel === "HSV") {
-        return [CENTER + x * RADIUS, CENTER - y * RADIUS];
+// Draw every point, and return how many are out of range: those are larger orange marks on the
+// edge of the canvas, in their direction from neutral.
+function drawDots(ctx, data) {
+    const neutral = toCanvas(data.neutral, data.color_model);
+    const outOfRange = [];
+
+    ctx.fillStyle = COLORS.dot;
+    for (let i = 0; i < data.x_coords.length; i++) {
+        const point = toCanvas([data.x_coords[i], data.y_coords[i]], data.color_model);
+        const edge = edgePoint(neutral, point);
+        if (edge) outOfRange.push(edge);
+        else ctx.fillRect(point[0] - 0.5, point[1] - 0.5, 1, 1);
     }
-    return [CENTER + (x - 0.5) * 2 * RADIUS, CENTER - (y - 0.5) * 2 * RADIUS];
+
+    ctx.fillStyle = COLORS.outOfRange;
+    for (const [x, y] of outOfRange) ctx.fillRect(x - 3, y - 3, 6, 6);
+    return outOfRange.length;
 }
 
+// Returns how many points are out of range.
 function drawVectorscope(canvas, data, showGuides, showSkin) {
     const ctx = canvas.getContext("2d");
 
@@ -163,49 +217,42 @@ function drawVectorscope(canvas, data, showGuides, showSkin) {
     ctx.fillRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
 
     if (!data) {
-        ctx.fillStyle = COLORS.textDim;
-        ctx.font = "12px monospace";
-        ctx.textAlign = "center";
-        ctx.fillText("No vectorscope data", CENTER, CENTER);
-        return;
+        drawMessage(ctx, "No vectorscope data");
+        return 0;
     }
-
-    drawGraticule(ctx);
 
     const colorModel = data.color_model;
 
-    if (!data.x_coords || !data.y_coords) return;
+    if (colorModel === "CIE xy") {
+        drawCIExyGrid(ctx);
+    } else {
+        drawGraticule(ctx);
+    }
 
     if (showGuides) {
         if (colorModel === "YCbCr") {
-            drawYCbCrTargets(ctx);
+            drawYCbCrTargets(ctx, data.guides);
         } else if (colorModel === "HSV") {
             drawHSVHueRing(ctx);
         } else if (colorModel === "CIE xy") {
-            drawCIExyOverlays(ctx);
+            drawCIExyOverlays(ctx, data);
         }
     }
 
     if (showSkin && colorModel === "YCbCr") {
-        drawSkinToneLine(ctx);
+        drawSkinToneLine(ctx, data.guides);
     }
 
-    ctx.save();
-    ctx.beginPath();
-    ctx.arc(CENTER, CENTER, RADIUS, 0, Math.PI * 2);
-    ctx.clip();
+    if (data.point_count === 0) drawMessage(ctx, "Only NaN or infinity");
+    return drawDots(ctx, data);
+}
 
-    ctx.fillStyle = COLORS.dot;
-    const xCoords = data.x_coords;
-    const yCoords = data.y_coords;
-
-    const coordLen = Math.min(xCoords.length, yCoords.length);
-    for (let i = 0; i < coordLen; i++) {
-        const pt = mapScatterPoint(xCoords[i], yCoords[i], colorModel);
-        ctx.fillRect(pt[0], pt[1], 1, 1);
-    }
-
-    ctx.restore();
+function drawMessage(ctx, text) {
+    ctx.fillStyle = COLORS.textDim;
+    ctx.font = "12px monospace";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, CENTER, CENTER);
 }
 
 app.registerExtension({
@@ -273,7 +320,7 @@ app.registerExtension({
 
             this._updateVectorscope = () => {
                 const data = this._vectorscopeData;
-                drawVectorscope(this._vsCanvas, data, this._showGuides, this._showSkin);
+                const outOfRange = drawVectorscope(this._vsCanvas, data, this._showGuides, this._showSkin);
 
                 this._vsGuidesBtn.style.background = this._showGuides ? COLORS.btnActive : COLORS.btnInactive;
                 this._vsGuidesBtn.style.borderColor = this._showGuides ? COLORS.borderActive : COLORS.borderInactive;
@@ -288,7 +335,9 @@ app.registerExtension({
                     this._vsInfoBar.textContent =
                         data.color_model + "  " +
                         (info.width || "?") + "x" + (info.height || "?") + "  " +
-                        (data.point_count ?? 0) + " pts";
+                        (data.point_count ?? 0) + " pts" +
+                        (outOfRange ? "  " + outOfRange + " out of range" : "") +
+                        (data.non_finite_count ? "  " + data.non_finite_count + " px NaN/Inf" : "");
                 } else {
                     this._vsInfoBar.textContent = "No data";
                 }

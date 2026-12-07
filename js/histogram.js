@@ -74,7 +74,15 @@ function drawHistogram(canvas, data, mode, useLog) {
             if (val > globalMax) globalMax = val;
         }
     }
-    if (globalMax === 0) return;
+    if (globalMax === 0) {
+        if (channels.some((ch) => data[ch.key])) {
+            ctx.fillStyle = COLORS.textDim;
+            ctx.font = "12px monospace";
+            ctx.textAlign = "center";
+            ctx.fillText("Only NaN or infinity", w / 2, h / 2);
+        }
+        return;
+    }
 
     // Draw each channel
     for (const ch of channels) {
@@ -261,9 +269,10 @@ app.registerExtension({
                 }
 
                 const info = data.image_info || {};
-                const range = info.data_range || [0, 1];
+                const range = info.data_range;
                 this._histRangeSpan.textContent =
-                    "Range: [" + range[0].toFixed(4) + " - " + range[1].toFixed(4) + "]  " + (info.width || "?") + "x" + (info.height || "?");
+                    "Range: " + (range ? "[" + range[0].toFixed(4) + " - " + range[1].toFixed(4) + "]" : "--") +
+                    "  " + (info.width || "?") + "x" + (info.height || "?");
 
                 // Bit depth readout
                 const bd = info.bit_depth;
@@ -277,19 +286,22 @@ app.registerExtension({
                 else statKeys = [mode];
 
                 // Average clip across displayed channels
-                let clipLow = 0, clipHigh = 0, count = 0;
+                let clipLow = 0, clipHigh = 0, count = 0, nonFinite = 0;
                 for (const key of statKeys) {
                     const s = data.stats[key];
                     if (!s) continue;
-                    clipLow += (s.clip_low ?? 0);
-                    clipHigh += (s.clip_high ?? 0);
+                    nonFinite += s.non_finite;
+                    if (s.clip_low === null) continue; // no finite values
+                    clipLow += s.clip_low;
+                    clipHigh += s.clip_high;
                     count++;
                 }
                 if (count > 0) {
                     clipLow /= count;
                     clipHigh /= count;
                 }
-                this._histClipSpan.textContent = "Clip: " + clipLow.toFixed(1) + "%/" + clipHigh.toFixed(1) + "%";
+                this._histClipSpan.textContent =
+                    count > 0 ? "Clip: " + clipLow.toFixed(1) + "%/" + clipHigh.toFixed(1) + "%" : "Clip: --";
 
                 // Show first channel stats in detail
                 const primary = data.stats[statKeys[0]];
@@ -297,7 +309,8 @@ app.registerExtension({
                     this._histStatsLine1.textContent =
                         "Mean: " + formatStat(primary.mean) + "  StdDev: " + formatStat(primary.stddev) + "  Median: " + formatStat(primary.median);
                     this._histStatsLine2.textContent =
-                        "P5: " + formatStat(primary.p5) + "  P95: " + formatStat(primary.p95);
+                        "P5: " + formatStat(primary.p5) + "  P95: " + formatStat(primary.p95) +
+                        (nonFinite ? "  NaN/Inf left out: " + nonFinite : "");
                 }
             };
 
