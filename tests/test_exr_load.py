@@ -706,11 +706,36 @@ NORMALIZE_LAYOUTS = {
         ("first", ("R", "G", "B")),
         ("later", (*_dotted("N", *"XYZ"), *_dotted("data", "one", "six", "ten", "two"))),
         ("lum", _dotted("lum", "Y", "A")),
+        ("depths", ("Z", "ZBack")),
+        ("mixed", (*_dotted("c", *"RGB"), *_dotted("mask", "alpha", "one", "six", "two"))),
+        ("mattes", _dotted("m", "A", "alpha")),
     ),
+    # Unprefixed channels of part 0: 0.4.2 also gave each one but R, G, B and A a layer of its own.
+    "part 0 RGBZ": (("main", ("R", "G", "B", "Z")), ("uv", ("u", "v"))),
+    "part 0 RGBAZ": (("main", (*RGBA, "Z")), ("uv", ("u", "v"))),
+    "part 0 Z id": (("main", ("Z", "id")), ("uv", ("u", "v"))),
+    "part 0 Z ZBack": (("main", ("Z", "ZBack")), ("uv", ("u", "v"))),
+    "part 0 Z ZBack id": (("main", ("Z", "ZBack", "id")), ("uv", ("u", "v"))),
+    "part 0 xyz id": (("main", (*"xyz", "id")), ("uv", ("u", "v"))),
+    "part 0 red green blue alpha": (("main", ("red", "green", "blue", "alpha")), ("uv", ("u", "v"))),
+    "part 0 alpha id": (("main", ("alpha", "id")), ("uv", ("u", "v"))),
+    # Two prefixed channels in part 0: 0.4.2 had no layer of the part's name, only the group's.
+    "part 0 depth.Z Zback": (("dpt", _dotted("depth", "Z", "Zback")), ("uv", ("u", "v"))),
+    "part 0 lum.Y A": (("lum2", _dotted("lum", *"YA")), ("uv", ("u", "v"))),
+    "one channel": (
+        ("main", ("id", "mask")),
+        ("matte", ("A",)),
+        ("c", (*_dotted("c", *"RGB"), "mask")),
+        ("d", (*_dotted("d", *"RGB"), "A")),
+    ),
+    "single part XYZA": (("main", (*"XYZ", "A", "m.A")),),
+    "single part alpha": (("main", (*"XYZ", "alpha")),),
+    "named RGA": (("main", ("R", "G", "A")),),
+    "unnamed RGA": ((None, ("R", "G", "A")),),
 }
 
 # (layout, layer, channels, what normalize does to them, 0.4.2's key for them, sha256 of the values 0.4.2 gave).
-# The digests are from running the 0.4.2 release (f456539) on these files; None where 0.4.2 dropped the channels.
+# The digests are from running the 0.4.2 release (f456539) on these files; None where 0.4.2 had no such layer.
 NORMALIZED = [
     ("part 0 groups", "main", "RGB", _min_max, "main", "afa719c73d656aba"),
     ("part 0 groups", "main", "A", _clamp, "main_alpha", "8691132eeaea978f"),
@@ -724,7 +749,7 @@ NORMALIZED = [
     ("part names", "normals", "W", _clamp, "normals_alpha", "8691132eeaea978f"),
     ("part names", "P", "XYZ", _min_max, "P", "c70d192b81562038"),
     ("part names", "rgbz", "RGB", _min_max, "rgbz", "fbb782b4cd75d121"),
-    ("part names", "rgbz", "Z", _clamp, "rgbz_alpha", "a4166ad53a63d96f"),
+    ("part names", "rgbz", "Z", _min_max, None, None),  # 0.4.2 had it only as rgbz_alpha, clamped
     ("part names", "five", ("one", "six", "ten"), _min_max, "five", "4d93467c794594a9"),
     ("part names", "five", ("two",), _clamp, "five_alpha", "635afddb5b5b4e8b"),
     ("part names", "five", ("zip",), _min_max, None, None),
@@ -744,15 +769,56 @@ NORMALIZED = [
     ("dropped by 0.4.2", "later.data", ("two",), _min_max, None, None),
     ("dropped by 0.4.2", "lum", "Y", _min_max, None, None),
     ("dropped by 0.4.2", "lum", "A", _clamp, None, None),
+    ("dropped by 0.4.2", "depths", "Z", _min_max, None, None),
+    ("dropped by 0.4.2", "depths", ("ZBack",), _min_max, None, None),
+    ("dropped by 0.4.2", "mixed.mask", ("one", "six", "two"), _min_max, None, None),
+    ("dropped by 0.4.2", "mixed.mask", ("alpha",), _clamp, None, None),
+    ("dropped by 0.4.2", "mattes", "A", _clamp, None, None),
+    ("dropped by 0.4.2", "mattes", ("alpha",), _clamp, None, None),
+    ("part 0 RGBZ", "main", "RGB", _min_max, "main", "afa719c73d656aba"),
+    ("part 0 RGBZ", "main", "Z", _min_max, "Z", "52f56da976a45b78"),
+    ("part 0 RGBAZ", "main", "RGB", _min_max, "main", "afa719c73d656aba"),
+    ("part 0 RGBAZ", "main", "A", _clamp, "main_alpha", "8691132eeaea978f"),
+    ("part 0 RGBAZ", "main", "Z", _min_max, "Z", "11987b1002b76c4b"),
+    ("part 0 Z id", "main", "Z", _min_max, "Z", "744b58abce8811ab"),
+    ("part 0 Z id", "main", ("id",), _min_max, "id", "3556133266656120"),
+    ("part 0 Z ZBack", "main", "Z", _min_max, "Z", "744b58abce8811ab"),
+    ("part 0 Z ZBack", "main", ("ZBack",), _min_max, "ZBack", "3556133266656120"),
+    ("part 0 Z ZBack id", "main", "Z", _min_max, "Z", "744b58abce8811ab"),
+    ("part 0 Z ZBack id", "main", ("ZBack",), _min_max, "ZBack", "3556133266656120"),
+    ("part 0 Z ZBack id", "main", ("id",), _min_max, "id", "f7f8e2fc8bfafb44"),
+    ("part 0 xyz id", "main", "xyz", _min_max, "main", "afa719c73d656aba"),
+    ("part 0 xyz id", "main", ("id",), _min_max, "id", "52f56da976a45b78"),
+    ("part 0 red green blue alpha", "main", ("red", "green", "blue"), _min_max, "main", "afa719c73d656aba"),
+    ("part 0 red green blue alpha", "main", ("alpha",), _clamp, "main_alpha", "8691132eeaea978f"),
+    ("part 0 alpha id", "main", ("alpha",), _min_max, "alpha", "744b58abce8811ab"),
+    ("part 0 alpha id", "main", ("id",), _min_max, "id", "3556133266656120"),
+    ("part 0 depth.Z Zback", "dpt", "Z", _min_max, "depth", "744b58abce8811ab"),
+    ("part 0 depth.Z Zback", "dpt", ("Zback",), _min_max, None, None),
+    ("part 0 lum.Y A", "lum2", "YA", _min_max, "lum", "5bb840c6b08b8ef1"),
+    ("named RGA", "rgba", "RGA", _min_max, "main", "afa719c73d656aba"),
+    ("unnamed RGA", "rgba", "RG", _min_max, None, None),
+    ("unnamed RGA", "rgba", "A", _clamp, None, None),
+    ("one channel", "main", ("id",), _min_max, "id", "744b58abce8811ab"),
+    ("one channel", "main", ("mask",), _min_max, "mask", "3556133266656120"),
+    ("one channel", "matte", "A", _min_max, "matte", "11987b1002b76c4b"),
+    ("one channel", "c", ("mask",), _min_max, None, None),
+    ("one channel", "d", "A", _clamp, None, None),
+    ("single part XYZA", "Z", "Z", _min_max, "Z", "f7f8e2fc8bfafb44"),
+    ("single part XYZA", "rgba", "A", _clamp, "main_alpha", "8691132eeaea978f"),
+    ("single part XYZA", "m", "A", _min_max, "m", "11987b1002b76c4b"),
+    ("single part alpha", "alpha", ("alpha",), _min_max, "alpha", "52f56da976a45b78"),
 ]
 
 
-def _normalize_layout(directory, layout):
-    """Every channel has its own range, and each reaches below 0 and into 0-1."""
+def _normalize_layout(directory, layout, above=None):
+    """Every channel has its own range. Each reaches below 0 and into 0-1, or with ``above`` is all over that."""
     ramp = pattern_values(1)[..., 0]
     parts = []
     for index, (name, channels) in enumerate(NORMALIZE_LAYOUTS[layout]):
         planes = [(ramp * (k + index + 2) - 0.5) * (-1) ** k for k in range(len(channels))]
+        if above is not None:
+            planes = [plane - plane.min() + above for plane in planes]
         parts.append(ExrPart(np.stack(planes, -1).astype(np.float32), channels, "float", name=name))
     return write_exr(directory / "layout.exr", *parts)
 
@@ -772,6 +838,20 @@ def test_normalize_gives_each_layer_what_0_4_2_gave(tmp_path, layout, key, chann
     assert_bit_exact(actual, scale(stored), f"{key} {channels}")
     if digest:
         assert hashlib.sha256(actual.tobytes()).hexdigest().startswith(digest), f"0.4.2's {old_key}"
+
+
+@pytest.mark.parametrize("layout", NORMALIZE_LAYOUTS)
+def test_normalize_flattens_only_what_the_table_clamps(tmp_path, layout):
+    """Depth of 5 and up must not become 1 everywhere."""
+    loaded = _load(_normalize_layout(tmp_path, layout, above=5), normalize=True)
+    flat = {
+        (key, short)
+        for key, info in loaded.metadata["layer_info"].items()
+        for index, short in enumerate(info["short_names"])
+        if len(_channel(loaded.layers[key], index).unique()) == 1
+    }
+    rows = [row for row in NORMALIZED if row[0] == layout]
+    assert flat == {(key, short) for _, key, shorts, scale, *_ in rows if scale is _clamp for short in shorts}
 
 
 # ---------------------------------------------------------------- what the sequence loader uses

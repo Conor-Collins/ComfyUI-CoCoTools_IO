@@ -24,7 +24,7 @@ import torch
 
 from .debug_utils import debug_log, format_layer_names
 from .exr_crypto import COMPONENTS, Cryptomatte, claimed_channels, find_cryptomattes
-from .exr_layers import ALPHA_CHANNEL_NAMES, group_channels, short_channel_name
+from .exr_layers import ALPHA_CHANNEL_NAMES, RGBA_CHANNELS, group_channels, short_channel_name
 from .preview_utils import generate_preview_for_comfyui
 
 try:
@@ -273,37 +273,78 @@ def _scale(planes: Sequence[np.ndarray], together: Sequence[int], how) -> list[n
     return out
 
 
+def _is_one_thing(names: Sequence[str]) -> bool:
+    """Whether three unprefixed channels are one colour or vector, not three kinds of data."""
+    triples = (*COLOUR_TRIPLES, ("red", "green", "blue"), *VECTOR_TRIPLES)
+    return set(names) <= set(RGBA_CHANNELS) or any(set(names) == set(triple) for triple in triples)
+
+
+def _named_together(names: Sequence[str]) -> tuple[list[int], bool]:
+    """(indices, is a vector) of the channels 0.4.2 picked by name: RGB, else XYZ, else a ``Z`` alone, else none."""
+    for triple in (*COLOUR_TRIPLES, *VECTOR_TRIPLES, ("Z",)):
+        if set(triple) <= set(names):
+            return [names.index(name) for name in triple], triple in VECTOR_TRIPLES
+    return [], False
+
+
 def _normalized(planes: Sequence[np.ndarray], key: str, part: Part, channels: Sequence[str]) -> list[np.ndarray]:
-    """One layer's data-window planes after ``normalize``: what 0.4.2 gave for the same channels.
+    """One layer's data-window planes after ``normalize``.
 
-    0.4.2 scaled channels in two ways. Where it did both, the one for this key counts.
+    Where 0.4.2 had a correctly named layer for a channel, this gives the same
+    values. Where it dropped the channel, or had it only under a wrong name
+    (depth as ``<part>_alpha``), the channel gets what suits it.
 
-    - Prefix groups of part 0 (``N.X``, ``N.Y``, ``N.Z`` -> ``N``), by channel
-      name: RGB min-max scaled together, XYZ divided by its largest absolute
-      value, a ``Z`` alone, else the first three channels min-max together.
-    - Any named part, under the part's name: its first three channels min-max
-      scaled together, whatever they are, and its 4th clamped to 0-1.
+    Which channels are min-max scaled together; the first rule that fits:
 
-    0.4.2 dropped every other channel. Here those layers min-max their first
-    three channels together, alpha left out; a channel past those is scaled
-    alone, and alpha is clamped to 0-1. A one-channel layer is always min-max scaled.
+    1. One channel: itself. Not an alpha that had no layer of its own in 0.4.2
+       (``A`` beside prefixed channels, or any alpha beside others in a later
+       part): clamped, see below.
+    2. A prefix group of part 0: RGB, else XYZ (divided by its largest absolute
+       value instead), else ``Z`` alone, else the first three. Not for 3 or
+       more channels whose key is the part's name and not the prefix: see 3.
+    3. The layer with a named part's first three channels: those three, as in
+       0.4.2's layer of the part's name. Not for unprefixed data in part 0
+       (``Z, ZBack, id``), which also had a layer per channel: see 4.
+    4. Other unprefixed channels of part 0: R, G and B.
+    5. Layers 0.4.2 dropped: RGB, else XYZ, else ``Z`` alone, else the first
+       three that are not alpha.
+
+    Each channel left over is scaled by itself, or clamped to 0-1 if it is
+    alpha or a named part's 4th channel (0.4.2's ``<part>_alpha``). ``Z`` is
+    never clamped, nor is an unprefixed channel of part 0 that had its own
+    layer, unless it is alpha and the 4th channel.
     """
     names = [short_channel_name(channel) for channel in channels]
     prefix = channels[0].rpartition(".")[0]
-    together, how = list(range(len(names)))[:3], _min_max
-    if prefix and part.index == 0 and (key != part.name or prefix == part.name):
-        for triple in (*COLOUR_TRIPLES, *VECTOR_TRIPLES, ("Z",)):
-            if set(triple) <= set(names):
-                together = [names.index(name) for name in triple]
-                how = _max_abs if triple in VECTOR_TRIPLES else _min_max
-                break
-    elif part.name is None or len(names) < 3 or tuple(channels[:3]) != part.channel_names[:3]:
-        together = [index for index, name in enumerate(names) if name not in ALPHA_CHANNEL_NAMES][:3] or together
+    first = list(range(len(names)))[:3]
+    has_part_first = part.name is not None and len(names) >= 3 and tuple(channels[:3]) == part.channel_names[:3]
+    had_own_layers = part.index == 0 and not prefix  # all but R, G, B and A
+    had_own_alpha = len(part.channel_names) == 1 or (part.index == 0 and channels[0] != "A")
+    picked, is_vector = _named_together(names)
+    how = _min_max
+    if len(names) == 1 and (names[0] not in ALPHA_CHANNEL_NAMES or had_own_alpha):
+        together = first
+    elif prefix and part.index == 0 and (key != part.name or prefix == part.name or len(names) < 3):
+        together = picked or first
+        how = _max_abs if is_vector else _min_max
+    elif has_part_first and (not had_own_layers or _is_one_thing(names[:3])):
+        together = first
+    elif had_own_layers:
+        together = [index for index, name in enumerate(names) if name in ("R", "G", "B")]
+    else:
+        together = picked or [index for index, name in enumerate(names) if name not in ALPHA_CHANNEL_NAMES][:3]
     out = _scale(planes, together, how)
+
     for index, name in enumerate(names):
-        if index not in together:
-            is_4th = part.name is not None and channels[index] in part.channel_names[3:4]
-            out = _scale(out, [index], _clamp if is_4th or name in ALPHA_CHANNEL_NAMES else _min_max)
+        if index in together:
+            continue
+        is_alpha = name in ALPHA_CHANNEL_NAMES
+        is_4th = part.name is not None and channels[index] in part.channel_names[3:4]
+        if had_own_layers and name not in RGBA_CHANNELS:
+            clamped = is_alpha and is_4th
+        else:
+            clamped = is_alpha or (is_4th and name != "Z")
+        out = _scale(out, [index], _clamp if clamped else _min_max)
     return out
 
 
