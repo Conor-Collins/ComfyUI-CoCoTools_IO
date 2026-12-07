@@ -5,5 +5,6 @@ import "./histogram.js";
 import "./vectorscope.js";
 import "./cryptomatte.js";
 import "./filebrowser.js";
+import "./warning_badge.js";
 
 console.log("CoCoTools_IO extensions loaded successfully");

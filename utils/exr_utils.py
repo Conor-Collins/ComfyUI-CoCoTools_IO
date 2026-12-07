@@ -2,7 +2,7 @@
 
 ``load_exr(path, normalize, window)`` returns a ``LoadedExr``: the seven node
 outputs, with the metadata still a dict. ``ExrProcessor.process_exr_data`` is
-the same in the form a node returns: metadata as JSON, plus a preview.
+the same in the form a node returns: metadata as JSON, plus the ``ui`` data.
 
 It puts together ``exr_read`` (native channel types, one pixel frame),
 ``exr_crypto`` (which channels are cryptomattes) and ``exr_layers`` (which
@@ -26,6 +26,7 @@ from .debug_utils import debug_log, format_layer_names
 from .exr_crypto import COMPONENTS, Cryptomatte, claimed_channels, find_cryptomattes
 from .exr_layers import ALPHA_CHANNEL_NAMES, RGBA_CHANNELS, group_channels, short_channel_name
 from .preview_utils import generate_preview_for_comfyui
+from .ui_warnings import image_ui
 
 try:
     from .exr_read import (
@@ -446,8 +447,8 @@ class ExrProcessor:
         node_id: str | None = None,
         layer_data: dict | None = None,
         window: str | Window = DEFAULT_WINDOW_MODE,
-    ) -> list | dict:
-        """``load_exr`` as a node result: the output list, or ``{"ui": ..., "result": ...}`` with a preview.
+    ) -> dict:
+        """``load_exr`` as a node result: ``{"ui": ..., "result": ...}``, with the preview in ``ui["images"]``.
 
         ``node_id`` and ``layer_data`` are ignored; the file is always read.
         """
@@ -458,4 +459,4 @@ class ExrProcessor:
                   f"Available EXR layers: {list(loaded.layers)}, cryptomatte: {list(loaded.cryptomatte)}")
         result = [*loaded[:-1], metadata_json(loaded.metadata)]
         preview = generate_preview_for_comfyui(loaded.image, image_path, is_sequence=False, frame_index=0)
-        return {"ui": {"images": preview}, "result": result} if preview else result
+        return {"ui": {"images": preview or [], **image_ui(loaded.image)}, "result": result}

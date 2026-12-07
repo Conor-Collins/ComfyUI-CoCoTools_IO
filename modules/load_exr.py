@@ -49,6 +49,7 @@ class LoadExr:
 
     FUNCTION = "load_image"
     CATEGORY = "Image/EXR"
+    HAS_INTERMEDIATE_OUTPUT = True  # ComfyUI sends the preview and badge data again on a cached run
 
     @classmethod
     def IS_CHANGED(cls, image_path, normalize=False, window="display", **kwargs):
@@ -68,7 +69,7 @@ class LoadExr:
             return float("NaN")
 
     def load_image(self, image_path: str, normalize: bool = False,
-                   node_id: str = None, layer_data: dict = None, window: str = "display", **kwargs) -> list:
+                   node_id: str = None, layer_data: dict = None, window: str = "display", **kwargs) -> dict:
         """
         Load a single EXR image with every part, layer and channel it holds.
         Returns, with h and w the size of the pixel frame that `window` selects:

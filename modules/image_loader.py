@@ -6,6 +6,8 @@ import OpenImageIO as oiio
 import tifffile
 from PIL import Image, ImageOps
 
+from ..utils.ui_warnings import image_ui
+
 # Import centralized logging setup
 try:
     from ..utils.debug_utils import setup_logging
@@ -60,7 +62,7 @@ class ImageLoader:
 
     def load_regular_image(
         self, image_path: str, normalize: bool = False, node_id: str = None
-    ) -> tuple[torch.Tensor, torch.Tensor, str]:
+    ) -> dict:
         """
         Main function to load and process a regular image (PNG, JPG, WebP, TIFF, ...).
 
@@ -90,7 +92,7 @@ class ImageLoader:
                 "bit_depth": bit_depth
             }
 
-            return rgb_tensor, alpha_tensor, str(metadata)
+            return {"ui": image_ui(rgb_tensor), "result": (rgb_tensor, alpha_tensor, str(metadata))}
 
         except Exception as e:
             logger.error(f"Error loading image {image_path}: {e}")

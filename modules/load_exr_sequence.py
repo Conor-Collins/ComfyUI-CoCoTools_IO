@@ -17,6 +17,7 @@ try:
     from ..utils.sequence_utils import SequenceHandler
     from ..utils.debug_utils import debug_log, format_tensor_info
     from ..utils.preview_utils import generate_preview_for_comfyui
+    from ..utils.ui_warnings import image_ui
 except ImportError as e:
     raise ImportError(f"Required utilities are not available: {e!s}. Please ensure utils are properly installed.") from e
 
@@ -78,6 +79,7 @@ class LoadExrSequence:
 
     FUNCTION = "load_sequence"
     CATEGORY = "Image/EXR"
+    HAS_INTERMEDIATE_OUTPUT = True  # ComfyUI sends the preview and badge data again on a cached run
 
     @classmethod
     def IS_CHANGED(cls, sequence_path, start_frame, end_frame, frame_step, normalize=False,
@@ -115,7 +117,7 @@ class LoadExrSequence:
 
     def load_sequence(self, sequence_path: str, start_frame: int, end_frame: int, frame_step: int,
                      normalize: bool = False, node_id: str = None, layer_data: dict = None,
-                     window: str = "display", missing_frame_fill: str = "magenta", **kwargs) -> list:
+                     window: str = "display", missing_frame_fill: str = "magenta", **kwargs) -> dict:
         """
         Load a sequence of EXR files as batched tensors.
 
@@ -163,8 +165,8 @@ class LoadExrSequence:
             # Generate preview for sequence (first frame) at full resolution
             preview_result = generate_preview_for_comfyui(loaded.image, sequence_path, is_sequence=True, frame_index=0)
 
-            # Return with preview if generated
-            return {"ui": {"images": preview_result}, "result": result} if preview_result else result
+            ui = {"images": preview_result or [], **image_ui(loaded.image, is_sequence=True)}
+            return {"ui": ui, "result": result}
 
         except Exception as e:
             logger.error(f"Error loading EXR sequence {sequence_path}: {e!s}")

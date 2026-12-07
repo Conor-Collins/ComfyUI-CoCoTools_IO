@@ -31,7 +31,7 @@ import numpy as np
 import pytest
 import tifffile
 import torch
-from harness import assert_bit_exact, import_pack, import_reference, special_values
+from harness import assert_bit_exact, import_pack, import_reference, node_outputs, special_values
 from PIL import Image, ImageOps
 
 REPO_IMG = Path(__file__).resolve().parents[1] / "img"
@@ -44,7 +44,7 @@ def loader():
 
 def load(path, **kwargs):
     """(image [H, W, 3], mask [H, W], metadata) for one file, batch dimension checked and removed."""
-    image, mask, metadata = loader().load_regular_image(str(path), **kwargs)
+    image, mask, metadata = node_outputs(loader().load_regular_image(str(path), **kwargs))
     assert image.ndim == 4 and image.shape[0] == 1 and image.shape[-1] == 3, image.shape
     assert mask.shape == (1, *image.shape[1:3]), (mask.shape, image.shape)
     return image[0], mask[0], metadata
@@ -597,7 +597,7 @@ def test_normalize_defaults_to_off(tmp_path):
     kind, options = type(loader()).INPUT_TYPES()["required"]["normalize"]
     assert (kind, options["default"]) == ("BOOLEAN", False)
     stored = _codes_40_to_200()
-    image, _, _ = loader().load_regular_image(str(write_png(tmp_path / "mid.png", stored)))
+    image, _, _ = node_outputs(loader().load_regular_image(str(write_png(tmp_path / "mid.png", stored))))
     assert_bit_exact(image[0], expected_float(stored), "image loaded without a normalize argument")
 
 
