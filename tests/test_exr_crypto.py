@@ -438,9 +438,43 @@ def test_manif_file_must_stay_in_the_exr_directory(tmp_path, manif_file, error, 
 
 def test_manifest_ids_become_8_lowercase_hex_digits():
     """Spec "Manifest": IDs are "always 8 digits of hexadecimal"; shorter or upper-case ones are normalised."""
-    attributes = metadata(manifest='{"a": "2A", "b": "13851A76", "c": "0"}')
+    attributes = metadata(manifest='{"a": "2A", "b": "13851A76"}')
     found = find_cryptomattes([PartHeader(None, tuple(crypto_channels()), attributes)])["CryptoObject"]
-    assert found.manifest == {"a": "0000002a", "b": "13851a76", "c": "00000000"}
+    assert found.manifest == {"a": "0000002a", "b": "13851a76"}
+
+
+@pytest.mark.parametrize("source", ["inline", "sidecar"])
+def test_manifest_names_with_id_0_are_dropped(tmp_path, source):
+    """Spec "Hash": ID 0 means no object, so a manifest name for it, however it is written, names nothing."""
+    text = '{"none": "00000000", "a": "2A", "short": "0", "sign bit": "80000000"}'
+    (tmp_path / "m.json").write_text(text, encoding="utf-8")
+    attributes = metadata(manifest=text) if source == "inline" else metadata(manif_file="m.json")
+    found = find_cryptomattes([PartHeader(None, (), attributes)], tmp_path / "s.exr")["CryptoObject"]
+    assert (found.manifest, found.manifest_error) == ({"a": "0000002a", "sign bit": "80000000"}, None)
+
+
+@pytest.mark.parametrize(
+    "types",
+    [
+        {"CryptoObject": ([0, 1, 2], True)},
+        {"Id": ([0, 2], False)},
+        {"PreviewOnly": ([], True), "Id": ([0], True)},
+        {"A": ([0, 11], True), "A12": ([0], True)},
+        {"Id": ([0], False), "Id_layer_group": ([0], False)},
+        {"Id_layer_group": ([0], True)},
+    ],
+    ids=lambda types: "+".join(types),
+)
+def test_every_entry_key_leads_back_to_its_type(types):
+    """``entry_keys`` names what ``entries`` gives, and ``type_of_entry`` inverts it, also for awkward type names."""
+    attributes, channels = {}, []
+    for index, (name, (levels, has_preview)) in enumerate(types.items()):
+        attributes.update(metadata(name, key=f"k{index}"))
+        channels += [f"{name}.R"] * has_preview + [f"{name}{level:02d}.R" for level in levels]
+    found = find_cryptomattes([PartHeader(None, channels, attributes)])
+    owners = {key: name for name, cryptomatte in found.items() for key in cryptomatte.entries()}
+    assert owners == {key: name for name, entry in types.items() for key in exr_crypto.entry_keys(name, *entry)}
+    assert {key: exr_crypto.type_of_entry(key, owners) for key in owners} == owners
 
 
 def test_manif_file_needs_the_exr_path():

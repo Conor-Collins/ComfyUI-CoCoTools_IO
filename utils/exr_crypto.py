@@ -46,7 +46,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -71,6 +71,8 @@ _NAME_WITH_LEVEL = re.compile(r"(.+)([0-9]{2})")
 _HEX_ID = re.compile(r"[0-9a-fA-F]{1,8}")
 _UNSET = object()
 
+LAYER_GROUP_SUFFIX = "_layer_group"
+
 
 class PartHeader(NamedTuple):
     """One part of the file, as ``find_cryptomattes`` takes it."""
@@ -89,7 +91,8 @@ class Cryptomatte:
     deprecated ``<name>`` layer's (r, g, b, a) the same way. The metadata
     fields are None for a type found by the name fallback (``from_metadata``
     False). ``manifest`` is the manifest as ``{name: 8 lowercase hex digits}``,
-    None when the file has none or it could not be read. ``manifest_error``
+    without names for ID 0, which is no object; None when the file has no
+    manifest or it could not be read. ``manifest_error``
     says what went wrong: why the manifest is None, or, when a refused
     ``manif_file`` fell back to the inline manifest, why it was refused. Both
     are None when the file simply has no manifest, which the specification
@@ -150,7 +153,7 @@ class Cryptomatte:
         for level in sorted(self.levels):
             entries[f"{self.name}{level:02d}"] = self.level_channels(level)
         if self.levels:
-            entries[f"{self.name}_layer_group"] = self.rank_channels
+            entries[self.name + LAYER_GROUP_SUFFIX] = self.rank_channels
         return entries
 
 
@@ -189,6 +192,34 @@ def find_cryptomattes(parts: Iterable[PartHeader | Sequence[Any]], exr_path=None
 def claimed_channels(cryptomattes: Mapping[str, Cryptomatte]) -> frozenset[ChannelRef]:
     """Every channel the cryptomattes claim, as (part index, channel name); the layers take the rest."""
     return frozenset(ref for cryptomatte in cryptomattes.values() for ref in cryptomatte.channels)
+
+
+def entry_keys(name: str, levels: Iterable[int], has_preview: bool) -> list[str]:
+    """The CRYPTOMATTE dict keys of a type with these levels, as ``Cryptomatte.entries`` names them."""
+    level_keys = [f"{name}{level:02d}" for level in sorted(levels)]
+    return [*([name] if has_preview else []), *level_keys, *([name + LAYER_GROUP_SUFFIX] if level_keys else [])]
+
+
+def type_of_entry(key: str, keys: Collection[str]) -> str:
+    """The type name that ``key`` of a CRYPTOMATTE dict belongs to, judged by the dict's ``keys`` alone.
+
+    As in ``_collect``, a key that is a type's own name is that type's preview
+    and not another's level: with types ``A`` and ``A12``, ``A12`` belongs to
+    ``A12``. Keys cannot show a type that has only a preview, so without its
+    layer group ``A12`` is taken for level 12 of ``A``; the loader's metadata
+    tells them apart (``entry_keys``).
+    """
+    own_group = key + LAYER_GROUP_SUFFIX in keys
+    stem = key.removesuffix(LAYER_GROUP_SUFFIX)
+    if stem != key and (not own_group or any(_type_of_level(other) == stem for other in keys)):
+        return stem
+    level_of = _type_of_level(key)
+    return level_of if not own_group and level_of and level_of + LAYER_GROUP_SUFFIX in keys else key
+
+
+def _type_of_level(key: str) -> str | None:
+    match = _NAME_WITH_LEVEL.fullmatch(key)
+    return match[1] if match else None
 
 
 def looks_like_cryptomatte(name: str) -> bool:
@@ -365,7 +396,10 @@ def _sidecar_path(manif_file: Any, exr_path) -> tuple[str | None, str | None]:
 
 
 def _parse_manifest(text: str) -> tuple[dict[str, str] | None, str | None]:
-    """(manifest, error): a JSON object of name -> hexadecimal ID, else None and what is wrong."""
+    """(manifest, error): a JSON object of name -> hexadecimal ID, else None and what is wrong.
+
+    A name with ID 0 is left out: 0 means no object ("Hash").
+    """
     try:
         manifest = json.loads(text)
     except (ValueError, RecursionError) as exc:
@@ -376,4 +410,4 @@ def _parse_manifest(text: str) -> tuple[dict[str, str] | None, str | None]:
         if not isinstance(value, str) or not _HEX_ID.fullmatch(value):
             return None, f"maps {name!r} to {value!r}, not a hexadecimal 32-bit ID"
     # The specification writes IDs as "always 8 digits of hexadecimal" ("Manifest").
-    return {name: f"{int(value, 16):08x}" for name, value in manifest.items()}, None
+    return {name: f"{int(value, 16):08x}" for name, value in manifest.items() if int(value, 16)}, None

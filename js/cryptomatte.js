@@ -193,6 +193,16 @@ app.registerExtension({
             if (onExecuted) onExecuted.apply(this, arguments);
             if (!message) return;
 
+            // Say what the run selected: the object's name, or its ID when no manifest names it
+            const xCoord = this.widgets?.find((w) => w.name === "x_coord")?.value ?? -1;
+            const yCoord = this.widgets?.find((w) => w.name === "y_coord")?.value ?? -1;
+            if (message.selected_object?.length > 0) {
+                this._cryptoCoordSpan.textContent =
+                    `Selected: (${xCoord}, ${yCoord}) - ${message.selected_object.join(", ")} - ${message.selected_pixels?.[0]} pixels`;
+            } else if (message.selected_object && xCoord >= 0 && yCoord >= 0) {
+                this._cryptoCoordSpan.textContent = `No object at (${xCoord}, ${yCoord})`;
+            }
+
             // Load preview image from UI data
             if (message.preview_image && message.preview_image.length > 0) {
                 const preview = message.preview_image[0];
@@ -227,15 +237,6 @@ app.registerExtension({
                         this._drawCryptoPreview(crossX, crossY);
                     } else {
                         this._drawCryptoPreview();
-                    }
-
-                    // Update status with pixel count
-                    if (message.selected_pixels && message.selected_pixels.length > 0) {
-                        const pixels = message.selected_pixels[0];
-                        if (pixels > 0) {
-                            this._cryptoCoordSpan.textContent =
-                                `Selected: (${xWidget?.value ?? "?"}, ${yWidget?.value ?? "?"}) - ${pixels} pixels`;
-                        }
                     }
                 };
                 const url = api.apiURL(

@@ -26,14 +26,27 @@ except ImportError:
         return f"{name} shape={tensor_shape}" if name else f"shape={tensor_shape}"
     DEBUG_MODE = "simple"
 
+from ..utils.exr_crypto import LAYER_GROUP_SUFFIX, entry_keys, type_of_entry
 from ..utils.exr_layers import resolve_layer_name, short_channel_name
 
 # float32 holds every integer up to this one exactly.
 FLOAT32_EXACT_LIMIT = 2**24
 
 
-def _metadata_error(problem: str) -> ValueError:
-    return ValueError(f"The 'metadata' input {problem}. Connect the 'metadata' output of the EXR loader that gives 'layers'.")
+def _metadata_error(problem: str, source: str = "layers") -> ValueError:
+    return ValueError(f"The 'metadata' input {problem}. Connect the 'metadata' output of the EXR loader that gives '{source}'.")
+
+
+def _metadata_table(metadata: str, table: str, source: str = "layers") -> dict:
+    """The object under ``table`` in the metadata JSON of the loader that gives this node's ``source`` input."""
+    try:
+        parsed = json.loads(metadata)
+    except (TypeError, ValueError) as error:
+        raise _metadata_error(f"is not valid JSON ({error})", source) from error
+    found = parsed.get(table) if isinstance(parsed, dict) else None
+    if not isinstance(found, dict):
+        raise _metadata_error(f"has no '{table}'", source)
+    return found
 
 
 def _layer_channels(layers: dict[str, torch.Tensor], metadata: str | None) -> dict[str, list[str] | int]:
@@ -47,13 +60,7 @@ def _layer_channels(layers: dict[str, torch.Tensor], metadata: str | None) -> di
     counts = {key: tensor.shape[3] if tensor.ndim == 4 else 1 for key, tensor in layers.items()}
     if metadata is None:
         return counts
-    try:
-        parsed = json.loads(metadata)
-    except (TypeError, ValueError) as error:
-        raise _metadata_error(f"is not valid JSON ({error})") from error
-    layer_info = parsed.get("layer_info") if isinstance(parsed, dict) else None
-    if not isinstance(layer_info, dict):
-        raise _metadata_error("has no 'layer_info'")
+    layer_info = _metadata_table(metadata, "layer_info")
     if layer_info.keys() != counts.keys():
         raise _metadata_error(
             f"does not match 'layers': it describes {sorted(layer_info)}, but the layers are {sorted(counts)}"
@@ -216,11 +223,70 @@ class LoadExrLayerByName:
         # Nodes downstream may call .view(), which a slice of a wider layer does not allow.
         return (image.contiguous(), mask.contiguous())
 
-# Define a copy of the main class for cryptomatte layers
+
+def _cryptomatte_type(cryptomatte: dict[str, torch.Tensor], key: str, types: dict | None) -> tuple[str, dict[str, str]]:
+    """The type that ``key`` belongs to, and its manifest ({} when there is none).
+
+    ``types`` is the ``cryptomatte`` table of the loader's metadata, or None
+    when that is not connected: the type then follows from the dict's keys.
+    Metadata that has no such type, or another number of levels than the
+    type's tensor, raises a ValueError.
+    """
+    if types is None:
+        return type_of_entry(key, cryptomatte), {}
+    for name, info in types.items():
+        info = info if isinstance(info, dict) else {}
+        levels, manifest = info.get("levels"), info.get("manifest")
+        if not (isinstance(levels, list) and all(isinstance(level, int) for level in levels)
+                and (manifest is None or isinstance(manifest, dict))):
+            raise _metadata_error(f"does not describe the levels and manifest of cryptomatte {name!r}", "cryptomatte")
+        if key not in entry_keys(name, levels, bool(info.get("preview_channels"))):
+            continue
+        group = cryptomatte.get(name + LAYER_GROUP_SUFFIX)
+        count = 0 if group is None else group.shape[-1]
+        if count != 4 * len(levels):
+            raise _metadata_error(
+                f"does not match 'cryptomatte': it lists {len(levels)} level(s) of 4 channels for {name!r}, "
+                f"which has {count} channels", "cryptomatte"
+            )
+        return name, manifest or {}
+    raise _metadata_error(f"has no cryptomatte with a {key!r} layer, only {sorted(types)}", "cryptomatte")
+
+
+def _picked_id(group: torch.Tensor, x: int, y: int) -> int | None:
+    """The ID with the highest coverage at pixel (x, y) of the first frame, as int32 bits; None if no object is there.
+
+    The specification stores the ranks in order of coverage, but not every
+    renderer does: in img/cryptomatte/cornellBox rank 0 can hold 7% of a pixel
+    and rank 1 the other 93%. Equal coverages go to the first rank. An ID of 0
+    (or -0.0) is no object, whatever its coverage.
+    """
+    ids = group[0, y, x, 0::2].view(torch.int32).tolist()
+    coverages = group[0, y, x, 1::2].tolist()
+    totals: dict[int, float] = {}
+    for rank_id, coverage in zip(ids, coverages):
+        if rank_id & 0x7FFFFFFF and coverage > 0:
+            totals[rank_id] = totals.get(rank_id, 0.0) + coverage
+    return max(totals, key=totals.get, default=None)
+
+
+def _matte(group: torch.Tensor, picked: int) -> torch.Tensor:
+    """[B, H, W]: each pixel's coverage by the ID with the int32 bits ``picked``, summed over every rank.
+
+    IDs are hashes, so they are compared bit for bit: as numbers, many lie
+    closer together, or closer to 0, than any tolerance.
+    """
+    mask = group.new_zeros(group.shape[:3])
+    for rank in range(group.shape[3] // 2):
+        is_other = group[..., 2 * rank].view(torch.int32) != picked
+        mask += group[..., 2 * rank + 1].masked_fill(is_other, 0)
+    return mask
+
+
 class CryptomatteLayer(LoadExrLayerByName):
     """
-    The Cryptomatte Shamble node allows selecting a specific cryptomatte layer from an EXR dictionary.
-    It is identical to the Load EXR Layer by Name node but filters for cryptomatte layers only.
+    The Cryptomatte Layer node selects one cryptomatte layer and, for a clicked pixel, gives the matte of the object
+    there: its exact coverage in every frame. Every layer of one cryptomatte type gives the same matte.
     """
 
     @classmethod
@@ -231,7 +297,7 @@ class CryptomatteLayer(LoadExrLayerByName):
                 "layer_name": ("STRING", {
                     "default": "none",
                     "multiline": False,
-                    "description": "Name of the cryptomatte layer to extract. Look for names starting with 'crypto' in the metadata."
+                    "description": "Name of the cryptomatte layer to extract. The names are in the loader's 'layer names' output, after 'crypto:'."
                 })
             },
             "optional": {
@@ -251,6 +317,10 @@ class CryptomatteLayer(LoadExrLayerByName):
                     "max": 16384,
                     "step": 1,
                     "description": "Y pixel coordinate for click-to-matte selection. Set to -1 to disable."
+                }),
+                "metadata": ("STRING", {
+                    "forceInput": True,
+                    "tooltip": "The metadata output of the EXR loader that gives 'cryptomatte'. Its manifest holds the object names, so the selected object is shown by name."
                 })
             }
         }
@@ -266,167 +336,104 @@ class CryptomatteLayer(LoadExrLayerByName):
         return float("NaN")  # Always execute
 
     def process_cryptomatte(self, cryptomatte: dict[str, torch.Tensor], layer_name: str,
-                            preview_image=None, x_coord: int = -1, y_coord: int = -1):
+                            preview_image=None, x_coord: int = -1, y_coord: int = -1, metadata: str | None = None):
         """
-        Extract a specific cryptomatte layer, optionally generating a matte mask
-        from the object ID at a clicked pixel position.
-        """
-        empty_result = {"result": (torch.zeros((1, 1, 1, 3)), torch.zeros((1, 1, 1))), "ui": {}}
+        Select a cryptomatte layer, and the matte of the object at a clicked pixel.
 
-        if not cryptomatte or len(cryptomatte) == 0:
-            debug_log(logger, "warning", "No cryptomatte layers available")
-            return empty_result
-
-        self.__class__.available_layers = ["none", *sorted(cryptomatte.keys())]
-
-        # Resolve layer name with fuzzy matching
-        layer_name = self._resolve_layer_name(cryptomatte, layer_name)
-        if not layer_name:
-            return empty_result
-
-        layer_tensor = cryptomatte[layer_name]
-
-        # Ensure image output is [1, H, W, 3] for IMAGE type compatibility
-        image_output = self._ensure_rgb_output(layer_tensor)
-
-        # Generate matte mask from click coordinates
-        mask_output, selected_pixels = self._generate_matte_mask(layer_tensor, x_coord, y_coord)
-
-        # Build UI data with preview image for click-to-matte JS widget
-        ui_data = self._build_preview_ui(preview_image, mask_output, selected_pixels)
-
-        return {"result": (image_output, mask_output), "ui": ui_data}
-
-    def _resolve_layer_name(self, cryptomatte, layer_name):
-        """Resolve a layer name against the cryptomatte dict with fuzzy matching."""
-        if not layer_name or layer_name == "none":
-            debug_log(logger, "warning", "No cryptomatte layer specified")
-            return None
-
-        if layer_name in cryptomatte:
-            return layer_name
-
-        original_name = layer_name
-
-        # Case-insensitive match
-        for key in cryptomatte:
-            if key.lower() == layer_name.lower():
-                debug_log(logger, "debug", f"Found cryptomatte '{key}' (case-insensitive)")
-                return key
-
-        # Partial match
-        matches = sorted([k for k in cryptomatte if layer_name.lower() in k.lower()], key=len)
-        if matches:
-            debug_log(logger, "debug", f"Using closest cryptomatte match: '{matches[0]}'")
-            return matches[0]
-
-        # Hierarchical match
-        for key in cryptomatte:
-            if '.' in key:
-                parts = key.split('.')
-                if any(part.lower() == layer_name.lower() for part in parts):
-                    debug_log(logger, "debug", f"Found hierarchical match: '{key}'")
-                    return key
-
-        # Fallback to first available
-        debug_log(logger, "warning", f"Cryptomatte layer '{original_name}' not found")
-        if cryptomatte:
-            first = next(iter(cryptomatte.keys()))
-            debug_log(logger, "debug", f"Using first available: '{first}'")
-            return first
-        return None
-
-    @staticmethod
-    def _ensure_rgb_output(layer_tensor):
-        """Ensure tensor is [1, H, W, 3] for IMAGE type output."""
-        if len(layer_tensor.shape) == 4:
-            if layer_tensor.shape[0] > 1:
-                layer_tensor = layer_tensor[0:1]
-            channels = layer_tensor.shape[3]
-            if channels == 3:
-                return layer_tensor
-            elif channels > 3:
-                return layer_tensor[:, :, :, :3]
-            else:
-                return layer_tensor[:, :, :, :1].repeat(1, 1, 1, 3)
-        elif len(layer_tensor.shape) == 3:
-            return layer_tensor[0:1].unsqueeze(3).repeat(1, 1, 1, 3)
-        return torch.zeros((1, 1, 1, 3))
-
-    def _generate_matte_mask(self, layer_tensor, x_coord, y_coord):
-        """
-        Generate a matte mask from a cryptomatte layer by sampling the object ID
-        hash at the given pixel and selecting all pixels with the same hash.
+        Args:
+            cryptomatte: The loader's cryptomatte keys to float32 [B, H, W, C] tensors
+            layer_name: A whole key, in any case if that is unique; "none" or "" gives placeholder outputs
+            preview_image: The image to show for clicking; its first frame is shown
+            x_coord, y_coord: The clicked pixel, in the cryptomatte's own pixels; -1 for no click
+            metadata: The loader's metadata JSON, which names the objects; None when not connected
 
         Returns:
-            Tuple of (mask_tensor [1, H, W], selected_pixel_count)
+            The node's "ui" data and "result", (image, mask). The image [B, H, W, 3] is the first 3 channels of the
+            layer. The mask [B, H, W] is the coverage, in every frame, of the object with the highest coverage at the
+            clicked pixel of the first frame: 0 everywhere without a click or an object there.
+
+        Raises:
+            ValueError: the name does not select exactly one layer, or the metadata is not valid or does not
+                describe that layer
         """
-        # Get spatial dimensions
-        if len(layer_tensor.shape) == 4:
-            height, width = layer_tensor.shape[1], layer_tensor.shape[2]
-        elif len(layer_tensor.shape) == 3:
-            height, width = layer_tensor.shape[1], layer_tensor.shape[2]
-        else:
-            return torch.zeros((1, 1, 1)), 0
+        types = None if metadata is None else _metadata_table(metadata, "cryptomatte", "cryptomatte")
+        self.__class__.available_layers = ["none", *sorted(cryptomatte or ())]
+        if not layer_name or layer_name == "none":
+            debug_log(logger, "warning", "No cryptomatte layer specified")
+            return {"result": (torch.zeros((1, 1, 1, 3)), torch.zeros((1, 1, 1))), "ui": {}}
+        if not cryptomatte:
+            raise ValueError(f"No cryptomatte layer matches {layer_name!r}: the input holds no cryptomatte at all")
 
-        if x_coord < 0 or y_coord < 0:
-            return torch.zeros((1, height, width)), 0
+        key, _ = resolve_layer_name(cryptomatte, {}, layer_name)  # without channels, only whole keys match
+        selected = cryptomatte[key]
+        if selected.ndim != 4 or selected.shape[3] == 0:
+            raise ValueError(f"Cryptomatte layer {key!r} has an unsupported shape: {tuple(selected.shape)}")
+        type_name, manifest = _cryptomatte_type(cryptomatte, key, types)
 
-        x_clamped = min(max(x_coord, 0), width - 1)
-        y_clamped = min(max(y_coord, 0), height - 1)
+        # As LoadExrLayerByName does: (c, c, c), (c0, c1, 0) or (c0, c1, c2). Only a preview has fewer than 4 channels.
+        image = selected[..., :3]
+        if image.shape[3] == 1:
+            image = image.repeat(1, 1, 1, 3)
+        elif image.shape[3] == 2:
+            image = torch.cat([image, torch.zeros_like(image[..., :1])], dim=3)
 
-        debug_log(logger, "debug", f"Click-to-matte at ({x_clamped}, {y_clamped})")
+        mask, selected_object = self._select_object(cryptomatte, type_name, selected.shape[:3], x_coord, y_coord, manifest)
+        selected_pixels = int(torch.count_nonzero(mask[0]))
+        if selected_object is not None:
+            debug_log(logger, "info", f"Cryptomatte '{type_name}': selected {selected_object} at ({x_coord}, {y_coord}), "
+                                      f"{selected_pixels} pixels in the first frame")
 
-        # Sample the cryptomatte hash at clicked pixel
-        # Search across all ranks (batch dim) and ID channels (even indices)
-        epsilon = 1e-6
-        hash_value = None
+        # The same keys every time, each with a list: ComfyUI joins them when the node runs once per item of a list.
+        ui_data = {
+            "selected_object": [] if selected_object is None else [selected_object],
+            "selected_pixels": [selected_pixels],
+            **self._build_preview_ui(preview_image, mask, selected_pixels)
+        }
+        # Nodes downstream may call .view(), which a slice of a wider layer does not allow.
+        return {"result": (image.contiguous(), mask), "ui": ui_data}
 
-        if len(layer_tensor.shape) == 4:
-            num_ranks = layer_tensor.shape[0]
-            num_channels = layer_tensor.shape[3]
-            for b in range(num_ranks):
-                for ch in range(0, num_channels, 2):
-                    val = layer_tensor[b, y_clamped, x_clamped, ch].item()
-                    if abs(val) > epsilon:
-                        hash_value = val
-                        break
-                if hash_value is not None:
-                    break
-        else:
-            val = layer_tensor[0, y_clamped, x_clamped].item()
-            if abs(val) > epsilon:
-                hash_value = val
-
-        if hash_value is None:
-            debug_log(logger, "debug", "No object at clicked position")
-            return torch.zeros((1, height, width)), 0
-
-        debug_log(logger, "debug", f"Sampled hash: {hash_value}")
-
-        # Build mask: match hash across all ranks and ID channels
-        match_mask = torch.zeros((1, height, width), dtype=torch.float32)
-
-        if len(layer_tensor.shape) == 4:
-            num_ranks = layer_tensor.shape[0]
-            num_channels = layer_tensor.shape[3]
-            for b in range(num_ranks):
-                for ch in range(0, num_channels, 2):
-                    channel_data = layer_tensor[b:b+1, :, :, ch]
-                    channel_match = (torch.abs(channel_data - hash_value) < epsilon).float()
-                    match_mask = torch.max(match_mask, channel_match)
-        else:
-            match_mask = (torch.abs(layer_tensor[0:1] - hash_value) < epsilon).float()
-
-        selected = int(match_mask.sum().item())
-        debug_log(logger, "debug", f"Matte mask: {selected} pixels selected")
-
-        return match_mask, selected
+    @staticmethod
+    def _select_object(cryptomatte, type_name, shape, x, y, manifest):
+        """
+        The matte [B, H, W] of the object at pixel (x, y) of the first frame, and what to call the object: its
+        manifest name, or its ID in hexadecimal. Without a click or an object there: zeros, and None.
+        """
+        nothing = torch.zeros(shape), None
+        if x < 0 or y < 0:
+            return nothing
+        group = cryptomatte.get(type_name + LAYER_GROUP_SUFFIX)
+        if group is None:
+            debug_log(logger, "warning", f"Cryptomatte '{type_name}' has only a preview and no ID channels: the mask is empty")
+            return nothing
+        if group.dtype != torch.float32 or group.ndim != 4 or group.shape[3] % 4:
+            raise ValueError(f"The IDs of cryptomatte {type_name!r} cannot be read: '{type_name}{LAYER_GROUP_SUFFIX}' must be "
+                             f"float32 with 4 channels per level, not {group.dtype} {tuple(group.shape)}")
+        height, width = group.shape[1:3]
+        if x >= width or y >= height:
+            debug_log(logger, "warning", f"Pixel ({x}, {y}) is outside the {width}x{height} cryptomatte: the mask is empty")
+            return nothing
+        picked = _picked_id(group, x, y)
+        if picked is None:
+            message = f"Cryptomatte '{type_name}' has no object at ({x}, {y}) of the first frame: the mask is empty"
+            if not group[0].any():
+                message += ". That frame has no objects at all; is it missing?"
+            debug_log(logger, "warning", message)
+            return nothing
+        hex_id = f"{picked & 0xFFFFFFFF:08x}"
+        # Two names can share an ID, and then nothing tells the objects apart.
+        names = [name for name, manifest_id in manifest.items() if manifest_id == hex_id]
+        return _matte(group, picked), ", ".join(names) or hex_id
 
     def _build_preview_ui(self, preview_image, mask_output, selected_pixels):
-        """Save preview image as temp file and build UI data dict for JS."""
+        """Save preview image as temp file and build UI data dict for JS. Without a preview, the lists are empty."""
+        no_preview = {"preview_image": [], "image_width": [], "image_height": []}
         if preview_image is None:
-            return {}
+            return no_preview
+        # Width x height, as users write it.
+        size, mask_size = ("x".join(map(str, reversed(tensor.shape[1:3]))) for tensor in (preview_image, mask_output))
+        if size != mask_size:
+            debug_log(logger, "warning", f"The preview_image is {size} but the cryptomatte is {mask_size}: a click on the "
+                                         "preview selects another pixel of the cryptomatte. Connect an image of the same size")
 
         try:
             import folder_paths
@@ -439,7 +446,7 @@ class CryptomatteLayer(LoadExrLayerByName):
             preview_np = (np.clip(frame, 0.0, 1.0) * 255).astype(np.uint8)
 
             # Overlay zebra stripe pattern on selected matte pixels
-            if selected_pixels > 0 and mask_output is not None:
+            if selected_pixels > 0:
                 mask_np = mask_output[0].cpu().numpy()
                 if mask_np.shape[0] == height and mask_np.shape[1] == width:
                     # Diagonal stripe pattern: (x + y) mod period < half_period
@@ -447,7 +454,7 @@ class CryptomatteLayer(LoadExrLayerByName):
                     yy, xx = np.mgrid[:height, :width]
                     stripe = ((xx + yy) % stripe_period) < (stripe_period // 2)
                     # Where mask is active: darken on dark stripes, lighten on light stripes
-                    active = mask_np > 0.5
+                    active = mask_np > 0
                     overlay = preview_np.astype(np.int16)
                     overlay[active & stripe] = np.clip(overlay[active & stripe] + 40, 0, 255)
                     overlay[active & ~stripe] = np.clip(overlay[active & ~stripe] - 40, 0, 255)
@@ -463,8 +470,7 @@ class CryptomatteLayer(LoadExrLayerByName):
                 "preview_image": [{"filename": filename, "subfolder": "", "type": "temp"}],
                 "image_width": [width],
                 "image_height": [height],
-                "selected_pixels": [selected_pixels],
             }
         except Exception as e:
             debug_log(logger, "warning", f"Preview save failed: {e}")
-            return {}
+            return no_preview
