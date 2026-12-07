@@ -1,3 +1,4 @@
+import json
 import os
 import torch
 import numpy as np
@@ -25,10 +26,72 @@ except ImportError:
         return f"{name} shape={tensor_shape}" if name else f"shape={tensor_shape}"
     DEBUG_MODE = "simple"
 
+from ..utils.exr_layers import resolve_layer_name, short_channel_name
+
+# float32 holds every integer up to this one exactly.
+FLOAT32_EXACT_LIMIT = 2**24
+
+
+def _metadata_error(problem: str) -> ValueError:
+    return ValueError(f"The 'metadata' input {problem}. Connect the 'metadata' output of the EXR loader that gives 'layers'.")
+
+
+def _layer_channels(layers: dict[str, torch.Tensor], metadata: str | None) -> dict[str, list[str] | int]:
+    """What ``resolve_layer_name`` needs to know about each layer's channels.
+
+    That is their short names from the ``layer_info`` of the loader's metadata
+    JSON, or only their count when ``metadata`` is None (not connected).
+    Metadata that does not describe exactly these layers, each with its
+    tensor's channel count, raises a ValueError: its names would be a guess.
+    """
+    counts = {key: tensor.shape[3] if tensor.ndim == 4 else 1 for key, tensor in layers.items()}
+    if metadata is None:
+        return counts
+    try:
+        parsed = json.loads(metadata)
+    except (TypeError, ValueError) as error:
+        raise _metadata_error(f"is not valid JSON ({error})") from error
+    layer_info = parsed.get("layer_info") if isinstance(parsed, dict) else None
+    if not isinstance(layer_info, dict):
+        raise _metadata_error("has no 'layer_info'")
+    if layer_info.keys() != counts.keys():
+        raise _metadata_error(
+            f"does not match 'layers': it describes {sorted(layer_info)}, but the layers are {sorted(counts)}"
+        )
+    return {key: _short_names(key, layer_info[key], count) for key, count in counts.items()}
+
+
+def _short_names(key: str, info, count: int) -> list[str]:
+    """One layer's short channel names from its ``layer_info`` entry, checked against the tensor's channel count."""
+    names = info.get("channels") if isinstance(info, dict) else None
+    if not (isinstance(names, list) and all(isinstance(name, str) for name in names)):
+        raise _metadata_error(f"does not list the channels of layer {key!r}")
+    if len(names) != count:
+        raise _metadata_error(
+            f"does not match 'layers': it lists {len(names)} channel(s) for layer {key!r}, which has {count}"
+        )
+    shorts = [short_channel_name(name) for name in names]
+    if info.get("short_names") != shorts:
+        raise _metadata_error(f"contradicts itself: 'channels' and 'short_names' of layer {key!r} differ")
+    return shorts
+
+
+def _to_float32(tensor: torch.Tensor, key: str) -> torch.Tensor:
+    """Layer values as float32, with a warning when integer or float64 values may not fit exactly."""
+    if tensor.dtype == torch.float32:
+        return tensor
+    # Compared before the conversion, which would round 2^24 + 1 down to the limit.
+    if (tensor.to(torch.float64).abs() > FLOAT32_EXACT_LIMIT).any():
+        debug_log(logger, "warning",
+                  f"Layer '{key}' has values beyond 2^24 ({FLOAT32_EXACT_LIMIT}), which float32 outputs may round: "
+                  "nearby IDs can become equal")
+    return tensor.to(torch.float32)
+
+
 class LoadExrLayerByName:
     """
-    The Load EXR Layer by Name node allows selecting a specific layer from an EXR layer dictionary.
-    It works like Nuke's Shuffle node, allowing users to pick a specific layer to output.
+    The Load EXR Layer by Name node selects one layer, or one channel of a layer, from an EXR layer dictionary.
+    It works like Nuke's Shuffle node. A name that does not select exactly one layer or channel raises an error.
     """
 
     # Class variables to store available layer names
@@ -47,12 +110,16 @@ class LoadExrLayerByName:
                 "layer_name": ("STRING", {
                     "default": "none",
                     "multiline": False,
-                    "description": "Name of the layer to extract from the EXR. You can find layer names in the metadata output of the Load EXR node."
+                    "description": "Name of the layer to extract from the EXR, '<layer>_alpha' for its alpha, or '<layer>.<channel>' for one channel (needs metadata). You can find layer names in the metadata output of the Load EXR node."
                 })
             },
             "optional": {
                 "conversion": (["Auto", "To RGB", "To Mask"], {
                     "default": "Auto"
+                }),
+                "metadata": ("STRING", {
+                    "forceInput": True,
+                    "tooltip": "The metadata output of the EXR loader that gives 'layers'. It holds the channel names, so any channel can be selected as '<layer>.<channel>'."
                 })
             }
         }
@@ -67,175 +134,76 @@ class LoadExrLayerByName:
         return float("NaN")  # Always execute
 
     def process_layer(self, layers: dict[str, torch.Tensor], layer_name: str,
-                     conversion: str = "Auto") -> tuple[torch.Tensor, torch.Tensor]:
+                     conversion: str = "Auto", metadata: str | None = None) -> tuple[torch.Tensor, torch.Tensor]:
         """
-        Extract a specific layer from the layers dictionary.
+        Extract one layer, or one channel of a layer, from the layers dictionary.
 
         Args:
-            layers: Dictionary of layer names to tensors
-            layer_name: Name of the layer to extract
-            conversion: How to convert the layer (Auto, To RGB, To Mask)
+            layers: Layer keys to tensors, [B, H, W] for 1 channel or [B, H, W, C]
+            layer_name: A layer key, '<key>_alpha' or '<key>.<channel>' (see resolve_layer_name);
+                "none" or "" gives placeholder outputs
+            conversion: Auto (image and mask), To RGB (image only) or To Mask (mask only)
+            metadata: The loader's metadata JSON, which names each layer's channels; None when not connected
 
         Returns:
-            Tuple containing (image, mask) tensors
-        """
-        # Check if we have any layers at all
-        if not layers or len(layers) == 0:
-            debug_log(logger, "warning", "No layers available", "No layers available in the input")
-            return (torch.zeros((1, 1, 1, 3)), torch.zeros((1, 1, 1)))
+            Tuple containing (image, mask) tensors, both float32. An output the selection
+            does not fill is a [1, 1, 1, 3] or [1, 1, 1] placeholder of zeros.
 
-        # Log the available layers for debugging
-        # debug_log(logger, "info", f"Found {len(layers)} layers: {format_layer_names(list(layers.keys()))}",
-        #          f"Available layers: {list(layers.keys())}")
+        Raises:
+            ValueError: the name does not select exactly one layer or channel, or the metadata
+                is not valid or does not match the layers
+        """
         if DEBUG_MODE == "verbose":
             for layer_key, layer_tensor in layers.items():
                 debug_log(logger, "info", "", f"Layer '{layer_key}' has shape {layer_tensor.shape} and type {layer_tensor.dtype}")
 
         # Update the class variable with available layer names
-        self.__class__.available_layers = ["none", *sorted(layers.keys())]
+        self.__class__.available_layers = ["none", *sorted(layers)]
 
-        # If the layer doesn't exist, try to find a close match
-        if layer_name not in layers and layer_name != "none":
-            original_name = layer_name
-            # Try to find an exact match ignoring case
-            case_insensitive_matches = [l for l in layers if l.lower() == layer_name.lower()]
-            if case_insensitive_matches:
-                layer_name = case_insensitive_matches[0]
-                debug_log(logger, "debug", "Found layer with different case",
-                         f"Layer name '{original_name}' found with different case: '{layer_name}'")
-            else:
-                # Try to find a partial match
-                matches = [l for l in layers if layer_name.lower() in l.lower()]
-                if matches:
-                    # Sort matches by length to find the closest match
-                    matches.sort(key=len)
-                    layer_name = matches[0]
-                    debug_log(logger, "debug", "Using closest layer match",
-                             f"Layer name '{original_name}' not found exactly, using closest match: '{layer_name}'")
-                else:
-                    # Try to match hierarchical names (e.g., "CITY SCENE.AO" when user enters "AO")
-                    hierarchical_matches = []
-                    for l in layers:
-                        if '.' in l:
-                            parts = l.split('.')
-                            # Check if any part matches the layer name
-                            if any(part.lower() == layer_name.lower() for part in parts):
-                                hierarchical_matches.append(l)
-
-                    if hierarchical_matches:
-                        layer_name = hierarchical_matches[0]
-                        debug_log(logger, "debug", "Found hierarchical match",
-                                 f"Found hierarchical layer match for '{original_name}': '{layer_name}'")
-                    else:
-                        # Try to match subimage names (e.g., "AO" for a subimage)
-                        subimage_matches = [l for l in layers if l.split('.')[0].lower() == layer_name.lower()]
-                        if subimage_matches:
-                            layer_name = subimage_matches[0]
-                            debug_log(logger, "debug", "Found subimage match",
-                                     f"Found subimage match for '{original_name}': '{layer_name}'")
-                        else:
-                            debug_log(logger, "warning", "Layer not found",
-                                     f"Layer '{original_name}' not found and no close matches")
-                            # Use the first available layer as fallback
-                            if len(layers) > 0:
-                                layer_name = next(iter(layers.keys()))
-                                debug_log(logger, "debug", "Using first available layer",
-                                         f"Using first available layer: {layer_name}")
-                            else:
-                                return (torch.zeros((1, 1, 1, 3)), torch.zeros((1, 1, 1)))
-
-        # If no layer is specified or "none" is selected, return empty tensors
+        channels = _layer_channels(layers, metadata)
+        image, mask = torch.zeros((1, 1, 1, 3)), torch.zeros((1, 1, 1))
         if not layer_name or layer_name == "none":
             debug_log(logger, "warning", "No layer specified", "No layer specified, returning empty tensors")
-            return (torch.zeros((1, 1, 1, 3)), torch.zeros((1, 1, 1)))
+            return (image, mask)
 
-        # Get the requested layer
-        layer_tensor = layers[layer_name]
+        key, index = resolve_layer_name(layers, channels, layer_name)
+        if key != layer_name:
+            # An alias, a channel, or a key spelled in another case: say what was taken.
+            selected = f"layer '{key}'" if index is None else f"channel {index + 1} of layer '{key}'"
+            debug_log(logger, "info", f"Layer name '{layer_name}' selects {selected}")
 
-        debug_log(logger, "debug", f"Processing layer '{layer_name}'",
-                 f"Processing layer '{layer_name}' with shape {layer_tensor.shape} and type {layer_tensor.dtype}")
+        tensor = layers[key]
+        if tensor.ndim == 3:
+            tensor = tensor.unsqueeze(3)
+        if tensor.ndim != 4 or tensor.shape[3] == 0:
+            raise ValueError(f"Layer {key!r} has an unsupported shape: {tuple(layers[key].shape)}")
+        if index is not None:
+            tensor = tensor[..., index:index + 1]
+        count = tensor.shape[3]
+        if count > 4:
+            names = channels[key]
+            rest = (f"'{key}.<channel>', which needs the 'metadata' input" if isinstance(names, int)
+                    else ", ".join(f"'{key}.{name}'" for name in names[4:]))
+            debug_log(logger, "warning",
+                      f"Layer '{key}' has {count} channels and the outputs hold at most the first 4. "
+                      f"Select the others one at a time: {rest}")
 
-        # Special handling for alpha layers only (not depth or Z)
-        is_alpha_layer = 'alpha' in layer_name.lower()
-
-        # Check tensor shape to determine its type
-        if len(layer_tensor.shape) == 4 and layer_tensor.shape[3] == 3:
-            # It's an RGB tensor [1, H, W, 3]
-            if conversion == "To Mask" or (conversion == "Auto" and is_alpha_layer):
-                # Convert RGB to mask by taking the mean across channels
-                mask_output = layer_tensor.mean(dim=3, keepdim=False)
-                image_output = None
-                debug_log(logger, "debug", "Converted to mask", f"Converted RGB tensor to mask: shape={mask_output.shape}")
-            else:
-                # Keep as an image
-                image_output = layer_tensor
-                mask_output = None
-                debug_log(logger, "debug", "Using as RGB image", f"Using RGB tensor as image: shape={image_output.shape}")
-        elif len(layer_tensor.shape) == 3:
-            # It's a single-channel tensor [1, H, W]
-            # Special handling for depth and Z channels
-            is_depth_or_z = 'depth' in layer_name.lower() or layer_name.lower() == 'z'
-
-            if conversion == "To RGB":
-                # Convert to RGB by replicating to 3 channels
-                image_output = torch.cat([layer_tensor.unsqueeze(3)] * 3, dim=3)
-                mask_output = None
-                debug_log(logger, "debug", "Converted to RGB", f"Converted single-channel tensor to RGB: shape={image_output.shape}")
-            elif is_depth_or_z:
-                # For depth and Z channels, return as image by default
-                image_output = torch.cat([layer_tensor.unsqueeze(3)] * 3, dim=3)
-                mask_output = None
-                debug_log(logger, "debug", "Converted depth to RGB", f"Converted depth/Z tensor to RGB: shape={image_output.shape}")
-            elif 'alpha' in layer_name.lower():
-                # For alpha channels, return as mask
-                mask_output = layer_tensor
-                image_output = None
-                debug_log(logger, "debug", "Using alpha as mask", f"Using alpha tensor as mask: shape={mask_output.shape}")
-            else:
-                # For other single-channel data, use the conversion setting
-                if conversion == "To Mask":
-                    mask_output = layer_tensor
-                    image_output = None
-                    debug_log(logger, "debug", "Using as mask", f"Using single-channel tensor as mask: shape={mask_output.shape}")
-                else:
-                    # Default to RGB for Auto mode for non-alpha channels
-                    image_output = torch.cat([layer_tensor.unsqueeze(3)] * 3, dim=3)
-                    mask_output = None
-                    debug_log(logger, "debug", "Using as RGB (Auto)", f"Using single-channel tensor as RGB (Auto): shape={image_output.shape}")
-        # Special case for empty tensors or tensors with shape [1, 1, 1, 3]
-        elif len(layer_tensor.shape) == 4 and layer_tensor.shape[1] == 1 and layer_tensor.shape[2] == 1:
-            # This is likely an empty tensor or a placeholder
-            # Check if it's an alpha or depth layer
-            if 'alpha' in layer_name.lower() or 'depth' in layer_name.lower():
-                # Create a proper mask tensor
-                # Get dimensions from another layer if possible
-                height, width = 720, 1280  # Default size
-                for other_name, other_tensor in layers.items():
-                    if other_name != layer_name and len(other_tensor.shape) >= 3:
-                        if len(other_tensor.shape) == 4 or len(other_tensor.shape) == 3:  # RGB tensor [1, H, W, 3]
-                            height, width = other_tensor.shape[1], other_tensor.shape[2]
-                        break
-
-                # Create a mask tensor with the correct dimensions
-                mask_output = torch.zeros((1, height, width))
-                image_output = None
-            else:
-                # Keep as an image
-                image_output = layer_tensor
-                mask_output = None
+        if conversion == "To Mask":
+            planes = _to_float32(tensor[..., :3], key)
+            mask = planes[..., 0] if count == 1 else planes.mean(dim=3)
         else:
-            # Unknown format, log error
-            debug_log(logger, "error", "Unsupported tensor shape",
-                     f"Layer '{layer_name}' has an unsupported tensor shape: {layer_tensor.shape}")
-            return (torch.zeros((1, 1, 1, 3)), torch.zeros((1, 1, 1)))
+            planes = _to_float32(tensor[..., :3 if conversion == "To RGB" else 4], key)
+            if count == 1:
+                image = planes.repeat(1, 1, 1, 3)
+            elif count == 2:
+                image = torch.cat([planes, torch.zeros_like(planes[..., :1])], dim=3)
+            else:
+                image = planes[..., :3]
+            if conversion != "To RGB" and count != 2 and count != 3:
+                mask = planes[..., 0 if count == 1 else 3]
 
-        # Set placeholder for any None outputs
-        if image_output is None:
-            image_output = torch.zeros((1, 1, 1, 3))
-        if mask_output is None:
-            mask_output = torch.zeros((1, 1, 1))
-
-        return (image_output, mask_output)
+        # Nodes downstream may call .view(), which a slice of a wider layer does not allow.
+        return (image.contiguous(), mask.contiguous())
 
 # Define a copy of the main class for cryptomatte layers
 class CryptomatteLayer(LoadExrLayerByName):

@@ -115,7 +115,7 @@ def group_channels(
 
 def resolve_layer_name(
     keys: Iterable[str],
-    channels_by_key: Mapping[str, Sequence[str] | LayerChannels],
+    channels_by_key: Mapping[str, Sequence[str] | LayerChannels | int],
     name: str,
 ) -> tuple[str, int | None]:
     """The layer, or the one channel, that ``name`` selects: ``(key, None)`` or ``(key, channel index)``.
@@ -124,7 +124,9 @@ def resolve_layer_name(
     gives a key's channel names in tensor order, full (``"N.X"``) or short
     (``"X"``); ``group_channels``' result can be passed as it is. A key it
     leaves out can still be selected whole, but has no ``_alpha`` alias and no
-    ``<key>.<channel>`` names.
+    ``<key>.<channel>`` names. A channel count (int) instead of names means the
+    names are unknown: ``<key>_alpha`` is then the 4th channel when there are 4
+    or more, and an unmatched name's error says to connect the loader's metadata.
 
     The rules (T23 §1 rules 2-6, decision D4), in order:
 
@@ -154,7 +156,12 @@ def resolve_layer_name(
     rules = (
         [(key, (key, None)) for key in keys],
         [(key + ALPHA_ALIAS_SUFFIX, (key, index)) for key, names in shorts.items() for index in _alpha_indices(names)],
-        [(f"{key}.{short}", (key, index)) for key, names in shorts.items() for index, short in enumerate(names)],
+        [
+            (f"{key}.{short}", (key, index))
+            for key, names in shorts.items()
+            for index, short in enumerate(names)
+            if short is not None
+        ],
     )
     folded = name.casefold()
     passes = (lambda spelling: spelling == name, lambda spelling: spelling.casefold() == folded)
@@ -169,7 +176,16 @@ def resolve_layer_name(
                     f"Layer name {name!r} is ambiguous: it could mean {meanings}. Type one of those exactly. "
                     f"Available layers: {_listing(keys)}."
                 )
-    hint = " Select one channel with '<layer>.<channel>', or a layer's alpha with '<layer>_alpha'." if shorts else ""
+    if any(None in names for names in shorts.values()):
+        hint = (
+            " Selecting a channel by name ('<layer>.<channel>', or '<layer>_alpha' on a layer with fewer than "
+            "4 channels) needs the channel names: connect the EXR loader's 'metadata' output to this node's "
+            "'metadata' input."
+        )
+    elif shorts:
+        hint = " Select one channel with '<layer>.<channel>', or a layer's alpha with '<layer>_alpha'."
+    else:
+        hint = ""
     raise ValueError(f"No layer matches {name!r}. Available layers: {_listing(keys)}.{hint}")
 
 
@@ -217,7 +233,10 @@ def _checked_claims(parts: Sequence[ExrPartChannels], claimed: Collection[tuple[
     return claimed
 
 
-def _short_names(key: str, channels) -> tuple[str, ...]:
+def _short_names(key: str, channels) -> tuple[str | None, ...]:
+    """The layer's short channel names in tensor order; None for each channel when only their count is known."""
+    if isinstance(channels, int):
+        return (None,) * channels
     if isinstance(channels, LayerChannels):
         channels = channels.channels
     if isinstance(channels, str):
@@ -225,15 +244,19 @@ def _short_names(key: str, channels) -> tuple[str, ...]:
     return tuple(short_channel_name(channel) for channel in channels)
 
 
-def _alpha_indices(names: Sequence[str]) -> list[int]:
+def _alpha_indices(names: Sequence[str | None]) -> list[int]:
     """Where a layer's alpha is: every channel named A, a or alpha, or else the 4th when there are 4 or more."""
     named = [index for index, short in enumerate(names) if short in ALPHA_CHANNEL_NAMES]
     return named or ([3] if len(names) >= 4 else [])
 
 
-def _describe(found: tuple[str, int | None], shorts: Mapping[str, tuple[str, ...]]) -> str:
+def _describe(found: tuple[str, int | None], shorts: Mapping[str, tuple[str | None, ...]]) -> str:
     key, index = found
-    return repr(key) if index is None else repr(f"{key}.{shorts[key][index]}")
+    if index is None:
+        return repr(key)
+    short = shorts[key][index]
+    # Without names, only the alias selects a channel.
+    return repr(f"{key}{ALPHA_ALIAS_SUFFIX}" if short is None else f"{key}.{short}")
 
 
 def _listing(keys: Sequence[str]) -> str:
