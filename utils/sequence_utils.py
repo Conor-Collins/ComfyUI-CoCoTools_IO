@@ -51,8 +51,8 @@ class SequenceHandler:
         Returns:
             Filename with properly padded frame number
         """
-        # Find the #### placeholder pattern
-        match = re.search(r'#+', filename)
+        # Find the #### placeholder; a single # is part of the name, as in detect_sequence_pattern
+        match = re.search(r'#{2,}', filename)
         if not match:
             return filename
 
@@ -151,16 +151,16 @@ class SequenceHandler:
 
     @staticmethod
     def generate_frame_paths(pattern_path: str, start_frame: int, end_frame: int, frame_step: int) -> list[str]:
-        """Generate list of frame paths based on pattern and parameters using improved regex approach"""
-        frame_paths = []
+        """
+        The path of every frame from start_frame to end_frame, whether or not the file exists
 
-        current_frame = start_frame
-        while current_frame <= end_frame:
-            frame_path = SequenceHandler.replace_frame_number(pattern_path, current_frame)
-            frame_paths.append(frame_path)
-            current_frame += frame_step
-
-        return frame_paths
+        The placeholder gives the minimum number of digits: with ####, frame 12000 is 12000.
+        It is only looked for in the file name, never in the directory.
+        """
+        name = os.path.basename(pattern_path)
+        directory = pattern_path[:len(pattern_path) - len(name)]
+        return [directory + SequenceHandler.replace_frame_number(name, frame)
+                for frame in range(start_frame, end_frame + 1, frame_step)]
 
     @staticmethod
     def select_sequence_frames(available_frames: list[tuple[int, str]], start_frame: int,

@@ -425,6 +425,11 @@ def _json_safe(value: Any) -> Any:
     return value if value is None or isinstance(value, (str, int, float)) else str(value)
 
 
+def metadata_json(metadata: Mapping[str, Any]) -> str:
+    """The ``metadata`` output: strict JSON, which browsers can parse too."""
+    return json.dumps(_json_safe(metadata), allow_nan=False)
+
+
 class ExrProcessor:
     """What the EXR loader nodes call."""
 
@@ -451,6 +456,6 @@ class ExrProcessor:
         loaded = load_exr(image_path, normalize, window)
         debug_log(logger, "info", f"Loaded {len(loaded.layers)} layers: {format_layer_names(list(loaded.layers))}",
                   f"Available EXR layers: {list(loaded.layers)}, cryptomatte: {list(loaded.cryptomatte)}")
-        result = [*loaded[:-1], json.dumps(_json_safe(loaded.metadata), allow_nan=False)]
+        result = [*loaded[:-1], metadata_json(loaded.metadata)]
         preview = generate_preview_for_comfyui(loaded.image, image_path, is_sequence=False, frame_index=0)
         return {"ui": {"images": preview}, "result": result} if preview else result
