@@ -309,10 +309,10 @@ def _normalized(planes: Sequence[np.ndarray], key: str, part: Part, channels: Se
     5. Layers 0.4.2 dropped: RGB, else XYZ, else ``Z`` alone, else the first
        three that are not alpha.
 
-    Each channel left over is scaled by itself, or clamped to 0-1 if it is
-    alpha or a named part's 4th channel (0.4.2's ``<part>_alpha``). ``Z`` is
-    never clamped, nor is an unprefixed channel of part 0 that had its own
-    layer, unless it is alpha and the 4th channel.
+    Each channel left over is min-max scaled by itself, or clamped to 0-1 if it
+    is alpha. An unprefixed ``a`` or ``alpha`` of part 0 also had its own,
+    scaled layer: it is clamped only as the part's 4th channel, where 0.4.2 had
+    it as ``<part>_alpha`` too. Only alpha is ever clamped.
     """
     names = [short_channel_name(channel) for channel in channels]
     prefix = channels[0].rpartition(".")[0]
@@ -336,15 +336,9 @@ def _normalized(planes: Sequence[np.ndarray], key: str, part: Part, channels: Se
     out = _scale(planes, together, how)
 
     for index, name in enumerate(names):
-        if index in together:
-            continue
-        is_alpha = name in ALPHA_CHANNEL_NAMES
-        is_4th = part.name is not None and channels[index] in part.channel_names[3:4]
-        if had_own_layers and name not in RGBA_CHANNELS:
-            clamped = is_alpha and is_4th
-        else:
-            clamped = is_alpha or (is_4th and name != "Z")
-        out = _scale(out, [index], _clamp if clamped else _min_max)
+        if index not in together:
+            own_layer = had_own_layers and name != "A" and channels[index] not in part.channel_names[3:4]
+            out = _scale(out, [index], _clamp if name in ALPHA_CHANNEL_NAMES and not own_layer else _min_max)
     return out
 
 

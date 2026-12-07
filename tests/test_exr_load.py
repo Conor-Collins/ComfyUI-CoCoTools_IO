@@ -730,12 +730,18 @@ NORMALIZE_LAYOUTS = {
     ),
     "single part XYZA": (("main", (*"XYZ", "A", "m.A")),),
     "single part alpha": (("main", (*"XYZ", "alpha")),),
+    # Blender's vector pass is two motion pairs: the 4th channel is data like the others.
+    "Blender vector": (("VL.Combined", _dotted("VL.Combined", *RGBA)), ("VL.Vector", _dotted("VL.Vector", *"XYZW"))),
+    "later motion": (("rgba", RGBA), ("motion", _dotted("motion", *"xyzw"))),
+    "single part vector": (("Vector", _dotted("Vector", *"XYZW")),),
+    "later RGB depth": (("rgba", RGBA), ("fg", ("R", "G", "B", "depth"))),
     "named RGA": (("main", ("R", "G", "A")),),
     "unnamed RGA": ((None, ("R", "G", "A")),),
 }
 
 # (layout, layer, channels, what normalize does to them, 0.4.2's key for them, sha256 of the values 0.4.2 gave).
-# The digests are from running the 0.4.2 release (f456539) on these files; None where 0.4.2 had no such layer.
+# The digests are from running the 0.4.2 release (f456539) on these files; None where 0.4.2 had no such layer,
+# or had it only under a wrong name: it clamped a part's 4th channel as <part>_alpha, whatever the channel was.
 NORMALIZED = [
     ("part 0 groups", "main", "RGB", _min_max, "main", "afa719c73d656aba"),
     ("part 0 groups", "main", "A", _clamp, "main_alpha", "8691132eeaea978f"),
@@ -743,18 +749,18 @@ NORMALIZED = [
     ("part 0 groups", "main.motion", "xyz", _max_abs, "motion", "b4954bcf4eb62edd"),
     ("part 0 groups", "main.motion", "w", _min_max, None, None),
     ("part 0 groups", "geo.N", "XYZ", _min_max, "geo", "c70d192b81562038"),
-    ("part 0 groups", "geo.N", "W", _clamp, "geo_alpha", "90e7215d60f9e665"),
+    ("part 0 groups", "geo.N", "W", _min_max, None, None),
     ("part 0 groups", "geo.P", "XYZ", _min_max, None, None),
     ("part names", "normals", "XYZ", _min_max, "normals", "afa719c73d656aba"),
-    ("part names", "normals", "W", _clamp, "normals_alpha", "8691132eeaea978f"),
+    ("part names", "normals", "W", _min_max, None, None),
     ("part names", "P", "XYZ", _min_max, "P", "c70d192b81562038"),
     ("part names", "rgbz", "RGB", _min_max, "rgbz", "fbb782b4cd75d121"),
-    ("part names", "rgbz", "Z", _min_max, None, None),  # 0.4.2 had it only as rgbz_alpha, clamped
+    ("part names", "rgbz", "Z", _min_max, None, None),
     ("part names", "five", ("one", "six", "ten"), _min_max, "five", "4d93467c794594a9"),
-    ("part names", "five", ("two",), _clamp, "five_alpha", "635afddb5b5b4e8b"),
+    ("part names", "five", ("two",), _min_max, None, None),
     ("part names", "five", ("zip",), _min_max, None, None),
     ("part 0 named as its group", "N", "XYZ", _max_abs, "N", "7d14103aec7dee8b"),
-    ("part 0 named as its group", "N", "W", _clamp, "N_alpha", "8691132eeaea978f"),
+    ("part 0 named as its group", "N", "W", _min_max, None, None),
     ("part 0 named as its group", "uv", "uv", _min_max, None, None),
     ("single part", "N", "XYZ", _max_abs, "N", "7d14103aec7dee8b"),
     ("single part", "c", "RGB", _min_max, "c", "d9022f991418b09b"),
@@ -808,6 +814,18 @@ NORMALIZED = [
     ("single part XYZA", "rgba", "A", _clamp, "main_alpha", "8691132eeaea978f"),
     ("single part XYZA", "m", "A", _min_max, "m", "11987b1002b76c4b"),
     ("single part alpha", "alpha", ("alpha",), _min_max, "alpha", "52f56da976a45b78"),
+    ("Blender vector", "VL.Combined", "RGB", _min_max, "VL.Combined", "afa719c73d656aba"),
+    ("Blender vector", "VL.Combined", "A", _clamp, "VL.Combined_alpha", "8691132eeaea978f"),
+    ("Blender vector", "VL.Vector", "XYZ", _min_max, "VL.Vector", "c70d192b81562038"),
+    ("Blender vector", "VL.Vector", "W", _min_max, None, None),
+    ("later motion", "rgba", "A", _clamp, "rgba_alpha", "8691132eeaea978f"),
+    ("later motion", "motion", "xyz", _min_max, "motion", "c70d192b81562038"),
+    ("later motion", "motion", "w", _min_max, None, None),
+    ("single part vector", "Vector", "XYZ", _max_abs, "Vector", "7d14103aec7dee8b"),
+    ("single part vector", "Vector", "W", _min_max, None, None),
+    ("later RGB depth", "rgba", "A", _clamp, "rgba_alpha", "8691132eeaea978f"),
+    ("later RGB depth", "fg", "RGB", _min_max, "fg", "c70d192b81562038"),
+    ("later RGB depth", "fg", ("depth",), _min_max, None, None),
 ]
 
 
@@ -842,7 +860,7 @@ def test_normalize_gives_each_layer_what_0_4_2_gave(tmp_path, layout, key, chann
 
 @pytest.mark.parametrize("layout", NORMALIZE_LAYOUTS)
 def test_normalize_flattens_only_what_the_table_clamps(tmp_path, layout):
-    """Depth of 5 and up must not become 1 everywhere."""
+    """Depth and motion of 5 and up must not become 1 everywhere; only alpha may."""
     loaded = _load(_normalize_layout(tmp_path, layout, above=5), normalize=True)
     flat = {
         (key, short)
@@ -850,6 +868,7 @@ def test_normalize_flattens_only_what_the_table_clamps(tmp_path, layout):
         for index, short in enumerate(info["short_names"])
         if len(_channel(loaded.layers[key], index).unique()) == 1
     }
+    assert {short for _, short in flat} <= {"A", "a", "alpha"}
     rows = [row for row in NORMALIZED if row[0] == layout]
     assert flat == {(key, short) for _, key, shorts, scale, *_ in rows if scale is _clamp for short in shorts}
 
