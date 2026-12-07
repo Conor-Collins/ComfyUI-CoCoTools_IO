@@ -3,6 +3,7 @@ import { api } from "../../../scripts/api.js";
 
 const PREVIEW_WIDTH = 400;
 const PREVIEW_HEIGHT = 300;
+const NO_SELECTION = "Click image to select object";
 
 app.registerExtension({
     name: "CocoTools.CryptomatteSelect",
@@ -27,7 +28,7 @@ app.registerExtension({
             const statusBar = document.createElement("div");
             statusBar.style.cssText = "width:100%;font:10px monospace;color:#888;display:flex;justify-content:space-between;padding:0 4px;";
             const coordSpan = document.createElement("span");
-            coordSpan.textContent = "Click image to select object";
+            coordSpan.textContent = NO_SELECTION;
             const pixelSpan = document.createElement("span");
             pixelSpan.textContent = "";
             statusBar.appendChild(coordSpan);
@@ -193,30 +194,33 @@ app.registerExtension({
             if (onExecuted) onExecuted.apply(this, arguments);
             if (!message) return;
 
+            // The pixel this run used; the widgets may have changed since it was queued
+            const x = message.x_coord?.[0] ?? -1;
+            const y = message.y_coord?.[0] ?? -1;
+            const clicked = x >= 0 && y >= 0;
+
             // Say what the run selected: the object's name, or its ID when no manifest names it
-            const xCoord = this.widgets?.find((w) => w.name === "x_coord")?.value ?? -1;
-            const yCoord = this.widgets?.find((w) => w.name === "y_coord")?.value ?? -1;
             if (message.selected_object?.length > 0) {
                 this._cryptoCoordSpan.textContent =
-                    `Selected: (${xCoord}, ${yCoord}) - ${message.selected_object.join(", ")} - ${message.selected_pixels?.[0]} pixels`;
-            } else if (message.selected_object && xCoord >= 0 && yCoord >= 0) {
-                this._cryptoCoordSpan.textContent = `No object at (${xCoord}, ${yCoord})`;
+                    `Selected: (${x}, ${y}) - ${message.selected_object.join(", ")} - ${message.selected_pixels?.[0]} pixels`;
+            } else {
+                this._cryptoCoordSpan.textContent = clicked ? `No object at (${x}, ${y})` : NO_SELECTION;
             }
 
             // Load preview image from UI data
             if (message.preview_image && message.preview_image.length > 0) {
                 const preview = message.preview_image[0];
                 const img = new Image();
+                this._cryptoLatestImg = img;
                 img.onload = () => {
+                    // A later run's image is loading or already shown
+                    if (this._cryptoLatestImg !== img) return;
                     this._cryptoPreviewImg = img;
                     this._cryptoImgWidth = message.image_width?.[0] || img.width;
                     this._cryptoImgHeight = message.image_height?.[0] || img.height;
 
-                    // Redraw with crosshair if we have active coordinates
-                    const xWidget = this.widgets?.find((w) => w.name === "x_coord");
-                    const yWidget = this.widgets?.find((w) => w.name === "y_coord");
-
-                    if (xWidget && yWidget && xWidget.value >= 0 && yWidget.value >= 0) {
+                    // Redraw with crosshair at the pixel this run used
+                    if (clicked) {
                         const canvas = this._cryptoCanvas;
                         const imgAspect = this._cryptoImgWidth / this._cryptoImgHeight;
                         const canvasAspect = canvas.width / canvas.height;
@@ -232,15 +236,16 @@ app.registerExtension({
                             drawX = (canvas.width - drawW) / 2;
                             drawY = 0;
                         }
-                        const crossX = drawX + (xWidget.value / this._cryptoImgWidth) * drawW;
-                        const crossY = drawY + (yWidget.value / this._cryptoImgHeight) * drawH;
+                        const crossX = drawX + (x / this._cryptoImgWidth) * drawW;
+                        const crossY = drawY + (y / this._cryptoImgHeight) * drawH;
                         this._drawCryptoPreview(crossX, crossY);
                     } else {
                         this._drawCryptoPreview();
                     }
                 };
+                // Every run writes the same file name, and the browser does not fetch the same URL again
                 const url = api.apiURL(
-                    `/view?filename=${encodeURIComponent(preview.filename)}&type=${preview.type}&subfolder=${encodeURIComponent(preview.subfolder || "")}`
+                    `/view?filename=${encodeURIComponent(preview.filename)}&type=${preview.type}&subfolder=${encodeURIComponent(preview.subfolder || "")}&rand=${Math.random()}`
                 );
                 img.src = url;
             }

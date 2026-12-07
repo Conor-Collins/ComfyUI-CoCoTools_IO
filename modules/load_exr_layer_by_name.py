@@ -331,6 +331,10 @@ class CryptomatteLayer(LoadExrLayerByName):
     CATEGORY = "Image/EXR"
     OUTPUT_NODE = True
 
+    # The "ui" data for js/cryptomatte.js. Every run returns every key, each with a list: ComfyUI joins them by the
+    # first run's keys when the node runs once per item of a list input.
+    UI_KEYS = ("selected_object", "selected_pixels", "x_coord", "y_coord", "preview_image", "image_width", "image_height")
+
     @classmethod
     def IS_CHANGED(cls, **kwargs):
         return float("NaN")  # Always execute
@@ -358,9 +362,10 @@ class CryptomatteLayer(LoadExrLayerByName):
         """
         types = None if metadata is None else _metadata_table(metadata, "cryptomatte", "cryptomatte")
         self.__class__.available_layers = ["none", *sorted(cryptomatte or ())]
+        ui_data = {key: [] for key in self.UI_KEYS}
         if not layer_name or layer_name == "none":
             debug_log(logger, "warning", "No cryptomatte layer specified")
-            return {"result": (torch.zeros((1, 1, 1, 3)), torch.zeros((1, 1, 1))), "ui": {}}
+            return {"result": (torch.zeros((1, 1, 1, 3)), torch.zeros((1, 1, 1))), "ui": ui_data}
         if not cryptomatte:
             raise ValueError(f"No cryptomatte layer matches {layer_name!r}: the input holds no cryptomatte at all")
 
@@ -383,12 +388,13 @@ class CryptomatteLayer(LoadExrLayerByName):
             debug_log(logger, "info", f"Cryptomatte '{type_name}': selected {selected_object} at ({x_coord}, {y_coord}), "
                                       f"{selected_pixels} pixels in the first frame")
 
-        # The same keys every time, each with a list: ComfyUI joins them when the node runs once per item of a list.
-        ui_data = {
-            "selected_object": [] if selected_object is None else [selected_object],
-            "selected_pixels": [selected_pixels],
+        ui_data.update(
+            selected_object=[] if selected_object is None else [selected_object],
+            selected_pixels=[selected_pixels],
+            x_coord=[x_coord],
+            y_coord=[y_coord],
             **self._build_preview_ui(preview_image, mask, selected_pixels)
-        }
+        )
         # Nodes downstream may call .view(), which a slice of a wider layer does not allow.
         return {"result": (image.contiguous(), mask), "ui": ui_data}
 
@@ -425,10 +431,9 @@ class CryptomatteLayer(LoadExrLayerByName):
         return _matte(group, picked), ", ".join(names) or hex_id
 
     def _build_preview_ui(self, preview_image, mask_output, selected_pixels):
-        """Save preview image as temp file and build UI data dict for JS. Without a preview, the lists are empty."""
-        no_preview = {"preview_image": [], "image_width": [], "image_height": []}
+        """Save preview image as temp file and build UI data dict for JS."""
         if preview_image is None:
-            return no_preview
+            return {}
         # Width x height, as users write it.
         size, mask_size = ("x".join(map(str, reversed(tensor.shape[1:3]))) for tensor in (preview_image, mask_output))
         if size != mask_size:
@@ -473,4 +478,4 @@ class CryptomatteLayer(LoadExrLayerByName):
             }
         except Exception as e:
             debug_log(logger, "warning", f"Preview save failed: {e}")
-            return no_preview
+            return {}

@@ -197,6 +197,14 @@ def test_the_matte_is_the_sum_over_all_ranks_without_clipping():
     assert_bit_exact(_select(cryptomatte, "Id00", 3, 0).mask, _row(1.25, 0.001953125, 0, 1), "mask")
 
 
+def test_coverage_in_the_last_ranks_counts():
+    """The object has only ranks 4 and 5 of the first pixel, the last of 3 levels."""
+    a = 0x3F800001
+    others = [(0x40000001 + rank, 0.125) for rank in range(4)]
+    cryptomatte = _ranks([*others, (a, 0.0625), (a, 0.03125)], [(a, 1)])
+    assert_bit_exact(_select(cryptomatte, "Id00", 1, 0).mask, _row(0.09375, 1), "mask")
+
+
 def test_one_id_in_several_ranks_is_picked_by_its_total():
     a, b = 0x3F800001, 0x40000001
     cryptomatte = _ranks([(a, 0.5), (b, 0.25), (b, 0.375)], [(a, 0.5), (b, 0.5)])
@@ -295,7 +303,7 @@ def test_no_name_gives_the_placeholders(tmp_path, name):
         selected = _select(cryptomatte, name, 10, 10)
         assert_bit_exact(selected.image, np.zeros((1, 1, 1, 3), np.float32), "image")
         assert_bit_exact(selected.mask, np.zeros((1, 1, 1), np.float32), "mask")
-        assert selected.ui == {}
+        assert selected.ui and all(value == [] for value in selected.ui.values())
 
 
 # ---------------------------------------------------------------- sequences
@@ -471,16 +479,24 @@ def test_a_preview_of_another_size_only_warns(tmp_path, caplog, shape):
 
 
 def test_ui_data_has_the_same_lists_on_every_run(tmp_path):
-    """ComfyUI joins the first run's keys over all runs when an input is a list."""
+    """ComfyUI joins the first run's keys over all runs when an input is a list, such as ["CryptoObject00", "none"]."""
     loaded = _load(crypto_object_exr(tmp_path))
     runs = [
-        _select(loaded.cryptomatte, GROUP, x, 0, preview_image=preview).ui
+        _select(loaded.cryptomatte, name, x, 0, preview_image=preview).ui
+        for name in (GROUP, "none", "")
         for x in (-1, 0)
         for preview in (None, torch.zeros(1, 48, 64, 3), torch.zeros(1, 48, 64, 7))
     ]
     assert {tuple(ui) for ui in runs} == {tuple(runs[0])}
     assert all(isinstance(value, list) for ui in runs for value in ui.values())
     json.dumps(runs)
+
+
+@pytest.mark.parametrize(("x", "y"), [(-1, -1), (10, 7), (500, 3)])
+def test_ui_data_holds_the_pixel_that_was_run(tmp_path, x, y):
+    """The status bar shows it: the widgets may have changed since the run was queued."""
+    ui = _select(_load(crypto_object_exr(tmp_path)).cryptomatte, GROUP, x, y).ui
+    assert (ui["x_coord"], ui["y_coord"]) == ([x], [y])
 
 
 def test_the_inputs_are_not_changed(tmp_path):
