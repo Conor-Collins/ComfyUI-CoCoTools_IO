@@ -176,6 +176,22 @@ def test_five_or_more_channels_warn_naming_the_unreached_ones(caplog):
     assert _warnings(caplog) == []
 
 
+def test_the_warning_does_not_recommend_a_name_that_is_itself_a_layer(caplog):
+    """``left.Z`` selects the layer ``left.Z``, so it must not be offered for channel Z of ``left``."""
+    rgbaz = ["left.R", "left.G", "left.B", "left.A", "left.Z"]
+
+    metadata = _metadata({"left": rgbaz, "left.Z": ["left.Z.V"]})
+    _select({"left": _layer(5), "left.Z": _layer(1)}, "left", metadata=metadata)
+    (warning,) = _warnings(caplog)
+    assert "left.Z" not in warning and "Select" not in warning and "channel Z" in warning
+
+    caplog.clear()
+    metadata = _metadata({"left": [*rgbaz, "left.id"], "left.Z": ["left.Z.V"]})
+    _select({"left": _layer(6), "left.Z": _layer(1)}, "left", metadata=metadata)
+    (warning,) = _warnings(caplog)
+    assert "left.Z" not in warning and "'left.id'" in warning and "channel Z" in warning
+
+
 def test_an_unsupported_tensor_shape_raises():
     """0.4.2 logged an error and gave a black pixel."""
     with pytest.raises(ValueError, match="unsupported shape"):
@@ -226,6 +242,18 @@ def test_mixed_layer_becomes_float32_and_warns_only_for_the_channels_given(caplo
     image, mask = _select(layers, "mix")
     assert_bit_exact(image, layer[..., :3].float())
     assert_bit_exact(mask, layer[..., 3].float())
+    assert len(_warnings(caplog)) == 1
+
+
+def test_inf_and_nan_alone_do_not_warn_about_2_to_the_24(caplog):
+    layer = torch.tensor([7.0, np.inf, -np.inf, np.nan], dtype=torch.float64).reshape(1, 1, 4)
+
+    _, mask = _select({"mix": layer}, "mix")
+    assert_bit_exact(mask, layer.float())
+    assert _warnings(caplog) == []
+
+    layer[0, 0, 0] = 2**24 + 1
+    _select({"mix": layer}, "mix")
     assert len(_warnings(caplog)) == 1
 
 
@@ -415,6 +443,7 @@ def _edited(edit):
         (_edited(lambda info: info["rgb"].update(channels=["R", "G", 3])), "does not list the channels of layer 'rgb'"),
         (_edited(lambda info: info.update(rgb=None)), "does not list the channels of layer 'rgb'"),
         (_edited(lambda info: info["rgb"].update(short_names=["B", "G", "R"])), "contradicts itself"),
+        (_edited(lambda info: info["rgb"].pop("short_names")), "has no 'short_names' for layer 'rgb'"),
     ],
 )
 @pytest.mark.parametrize("name", ["rgb", "Z", "rgb.R", "none"])
@@ -426,6 +455,52 @@ def test_invalid_or_disagreeing_metadata_raises(metadata, problem, name):
         _select(layers, name, metadata=metadata)
 
     assert "'metadata'" in str(raised.value)
+
+
+# ---------------------------------------------------------------- a key typed exactly is never swapped for another case
+
+
+def test_alpha_of_an_exact_key_never_comes_from_a_key_in_another_case():
+    layers = {"m": _layer(2), "M": _layer(4)}
+    metadata = _metadata({"m": ["m.u", "m.v"], "M": ["M.R", "M.G", "M.B", "M.A"]})
+
+    for name in ("m_alpha", "m_ALPHA"):
+        with pytest.raises(ValueError, match="connect the EXR loader's 'metadata' output"):
+            _select(layers, name)
+        with pytest.raises(ValueError, match="No layer matches"):
+            _select(layers, name, metadata=metadata)
+    assert_bit_exact(_select(layers, "M_alpha")[1], _layer(4)[..., 3])
+    # With no key typed exactly, a unique match ignoring case still counts.
+    assert_bit_exact(_select({"Specular": _layer(4)}, "specular_alpha")[1], _layer(4)[..., 3])
+
+
+def test_channel_of_an_exact_key_never_comes_from_a_key_in_another_case():
+    layers = {"n": _layer(2), "N": _layer(3)}
+    metadata = _metadata({"n": ["n.U", "n.v"], "N": ["N.X", "N.Y", "N.Z"]})
+
+    for name in ("n.X", "n.x", "N.U", "N.v"):
+        with pytest.raises(ValueError, match="No layer matches"):
+            _select(layers, name, metadata=metadata)
+    assert_bit_exact(_select(layers, "N.x", metadata=metadata)[1], _layer(3)[..., 0])
+    assert_bit_exact(_select(layers, "n.u", metadata=metadata)[1], _layer(2)[..., 0])
+
+
+def test_the_exact_key_rule_leaves_exact_names_and_other_layers_alone():
+    resolve = import_pack("utils.exr_layers").resolve_layer_name
+
+    # "x.m" has no alpha, but "x" has a channel spelled exactly "m_alpha"; ignoring case is not enough.
+    assert resolve(["x.m", "x"], {"x.m": ["u", "v"], "x": ["m_alpha"]}, "x.m_alpha") == ("x", 0)
+    with pytest.raises(ValueError, match="No layer matches"):
+        resolve(["x.m", "X"], {"x.m": ["u", "v"], "X": ["m_alpha"]}, "x.m_alpha")
+    # "left.Diffuse" is another layer, not "left" in another case: 0.4.2's "left.diffuse_alpha" still finds it.
+    for channels in ({"left": 4, "left.Diffuse": 4}, {"left": "RGBA", "left.Diffuse": "RGBA"}):
+        channels = {key: value if isinstance(value, int) else list(value) for key, value in channels.items()}
+        assert resolve(channels, channels, "left.diffuse_alpha") == ("left.Diffuse", 3)
+    # A whole key ignoring case still comes first.
+    assert resolve(["m", "M_Alpha"], {"m": 2, "M_Alpha": 1}, "m_alpha") == ("M_Alpha", None)
+    # Both keys have the channel ignoring case: still ambiguous (Amendment 2).
+    with pytest.raises(ValueError, match="ambiguous"):
+        resolve(["m", "M"], {"m": 4, "M": 4}, "m_ALPHA")
 
 
 # ---------------------------------------------------------------- the resolver with channel counts only

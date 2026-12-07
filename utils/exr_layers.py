@@ -144,6 +144,12 @@ def resolve_layer_name(
     picked silently. A name that matches nothing raises a ValueError listing the
     available keys.
 
+    A key typed exactly is never swapped for one that differs only in case: when
+    the text before ``_alpha``, or before the last dot, is itself a key, the
+    second pass matches that rule only if that key has the channel, and raises
+    otherwise. With keys ``m`` (no alpha) and ``M`` (R, G, B, A), ``m_alpha``
+    raises.
+
     Rule 1 of the design, ``"none"`` or ``""`` giving placeholder outputs, is
     the node's: here they are ordinary names. The name is used as given,
     without stripping spaces.
@@ -153,21 +159,30 @@ def resolve_layer_name(
     keys = list(dict.fromkeys(keys))
     shorts = {key: _short_names(key, channels_by_key[key]) for key in keys if key in channels_by_key}
     # Each rule's candidates: (the name that selects it, (key, channel index or None)).
-    rules = (
-        [(key, (key, None)) for key in keys],
-        [(key + ALPHA_ALIAS_SUFFIX, (key, index)) for key, names in shorts.items() for index in _alpha_indices(names)],
-        [
-            (f"{key}.{short}", (key, index))
-            for key, names in shorts.items()
-            for index, short in enumerate(names)
-            if short is not None
-        ],
-    )
+    whole = [(key, (key, None)) for key in keys]
+    alphas = [
+        (key + ALPHA_ALIAS_SUFFIX, (key, index)) for key, names in shorts.items() for index in _alpha_indices(names)
+    ]
+    channels = [
+        (f"{key}.{short}", (key, index))
+        for key, names in shorts.items()
+        for index, short in enumerate(names)
+        if short is not None
+    ]
+    # The key part of the name as typed, under the alias and the channel rule.
+    stem, suffix = name[: -len(ALPHA_ALIAS_SUFFIX)], name[-len(ALPHA_ALIAS_SUFFIX) :]
+    alpha_of = stem if suffix.casefold() == ALPHA_ALIAS_SUFFIX else None
+    channel_of = name.rpartition(".")[0]
     folded = name.casefold()
-    passes = (lambda spelling: spelling == name, lambda spelling: spelling.casefold() == folded)
-    for same in passes:
-        for candidates in rules:
-            hits = [found for spelling, found in candidates if same(spelling)]
+    for ignore_case in (False, True):
+        for candidates, typed_key in ((whole, None), (alphas, alpha_of), (channels, channel_of)):
+            hits = [
+                found
+                for spelling, found in candidates
+                if spelling == name or (ignore_case and spelling.casefold() == folded)
+            ]
+            if ignore_case and typed_key in keys and typed_key not in [key for key, _ in hits]:
+                raise _no_match(name, keys, shorts)
             if len(hits) == 1:
                 return hits[0]
             if hits:
@@ -176,6 +191,10 @@ def resolve_layer_name(
                     f"Layer name {name!r} is ambiguous: it could mean {meanings}. Type one of those exactly. "
                     f"Available layers: {_listing(keys)}."
                 )
+    raise _no_match(name, keys, shorts)
+
+
+def _no_match(name: str, keys: Sequence[str], shorts: Mapping[str, tuple[str | None, ...]]) -> ValueError:
     if any(None in names for names in shorts.values()):
         hint = (
             " Selecting a channel by name ('<layer>.<channel>', or '<layer>_alpha' on a layer with fewer than "
@@ -186,7 +205,7 @@ def resolve_layer_name(
         hint = " Select one channel with '<layer>.<channel>', or a layer's alpha with '<layer>_alpha'."
     else:
         hint = ""
-    raise ValueError(f"No layer matches {name!r}. Available layers: {_listing(keys)}.{hint}")
+    return ValueError(f"No layer matches {name!r}. Available layers: {_listing(keys)}.{hint}")
 
 
 def _group_of(channel: str, multipart: bool) -> tuple[bool, str]:

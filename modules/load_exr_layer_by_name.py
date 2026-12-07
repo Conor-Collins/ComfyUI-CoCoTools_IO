@@ -70,8 +70,10 @@ def _short_names(key: str, info, count: int) -> list[str]:
         raise _metadata_error(
             f"does not match 'layers': it lists {len(names)} channel(s) for layer {key!r}, which has {count}"
         )
+    if info.get("short_names") is None:
+        raise _metadata_error(f"has no 'short_names' for layer {key!r}")
     shorts = [short_channel_name(name) for name in names]
-    if info.get("short_names") != shorts:
+    if info["short_names"] != shorts:
         raise _metadata_error(f"contradicts itself: 'channels' and 'short_names' of layer {key!r} differ")
     return shorts
 
@@ -81,7 +83,9 @@ def _to_float32(tensor: torch.Tensor, key: str) -> torch.Tensor:
     if tensor.dtype == torch.float32:
         return tensor
     # Compared before the conversion, which would round 2^24 + 1 down to the limit.
-    if (tensor.to(torch.float64).abs() > FLOAT32_EXACT_LIMIT).any():
+    # Inf and NaN convert exactly.
+    values = tensor.to(torch.float64)
+    if ((values.abs() > FLOAT32_EXACT_LIMIT) & values.isfinite()).any():
         debug_log(logger, "warning",
                   f"Layer '{key}' has values beyond 2^24 ({FLOAT32_EXACT_LIMIT}), which float32 outputs may round: "
                   "nearby IDs can become equal")
@@ -181,12 +185,19 @@ class LoadExrLayerByName:
             tensor = tensor[..., index:index + 1]
         count = tensor.shape[3]
         if count > 4:
-            names = channels[key]
-            rest = (f"'{key}.<channel>', which needs the 'metadata' input" if isinstance(names, int)
-                    else ", ".join(f"'{key}.{name}'" for name in names[4:]))
-            debug_log(logger, "warning",
-                      f"Layer '{key}' has {count} channels and the outputs hold at most the first 4. "
-                      f"Select the others one at a time: {rest}")
+            message = f"Layer '{key}' has {count} channels and the outputs hold at most the first 4."
+            if metadata is None:
+                message += f" Select the others one at a time as '{key}.<channel>', which needs the 'metadata' input."
+            else:
+                # '<key>.<channel>' selects the layer of that name, if there is one, and not the channel.
+                others = channels[key][4:]
+                hidden = [name for name in others if f"{key}.{name}" in layers]
+                reachable = [f"'{key}.{name}'" for name in others if name not in hidden]
+                if reachable:
+                    message += f" Select the others one at a time: {', '.join(reachable)}."
+                if hidden:
+                    message += f" Not selectable, because another layer has the same name: channel {', '.join(hidden)}."
+            debug_log(logger, "warning", message)
 
         if conversion == "To Mask":
             planes = _to_float32(tensor[..., :3], key)
