@@ -1,3 +1,4 @@
+import asyncio
 import os
 import logging
 
@@ -43,8 +44,8 @@ def _open(path, ext_set):
     """
     The browse response for a folder, or for the folder of a file, with that file's name under "selected".
 
-    A file counts only when its folder's listing shows it, so hidden and filtered files stay unselectable.
-    Raises OSError when there is nothing to show.
+    A file counts only when its folder's listing shows it. Any other file is an error, and the same one as a file
+    that does not exist. Raises OSError when there is nothing to show.
     """
     drive, rest = os.path.splitdrive(path)
     if drive.endswith(":") and not rest:
@@ -54,7 +55,10 @@ def _open(path, ext_set):
         return _list_folder(path, ext_set)
     if os.path.isfile(path):
         folder, name = os.path.split(path)
-        response = _list_folder(folder, ext_set)
+        try:
+            response = _list_folder(folder, ext_set)
+        except OSError:
+            raise FileNotFoundError(path) from None
         for item in response["items"]:
             if item["type"] == "file" and os.path.normcase(item["name"]) == os.path.normcase(name):
                 return {**response, "selected": item["name"]}
@@ -87,6 +91,28 @@ def _starting_points():
     return {"path": "", "parent": "", "items": items}
 
 
+def _browse(path, ext_set, start):
+    """The browse response for what the user asked for, and its HTTP status."""
+    if not path:
+        return _starting_points(), 200
+
+    path = os.path.normpath(os.path.expanduser(path))
+    if start:
+        for candidate in _start_paths(path):
+            try:
+                return _open(candidate, ext_set), 200
+            except OSError:
+                continue
+        return _starting_points(), 200
+
+    try:
+        return _open(path, ext_set), 200
+    except PermissionError:
+        return {"error": f"Permission denied: {path}"}, 403
+    except OSError:
+        return {"error": f"No such folder or selectable file: {path}"}, 400
+
+
 @server.PromptServer.instance.routes.get("/cocotools/browse")
 async def browse_directory(request):
     """
@@ -102,21 +128,6 @@ async def browse_directory(request):
     if extensions:
         ext_set = {e.strip().lower().lstrip(".") for e in extensions.split(",")}
 
-    if not path:
-        return web.json_response(_starting_points())
-
-    path = os.path.normpath(os.path.expanduser(path))
-    if query.get("start"):
-        for candidate in _start_paths(path):
-            try:
-                return web.json_response(_open(candidate, ext_set))
-            except OSError:
-                continue
-        return web.json_response(_starting_points())
-
-    try:
-        return web.json_response(_open(path, ext_set))
-    except PermissionError:
-        return web.json_response({"error": f"Permission denied: {path}"}, status=403)
-    except OSError:
-        return web.json_response({"error": f"No such folder or selectable file: {path}"}, status=400)
+    # In a thread: an offline network share can take a long time to answer, and ComfyUI must not wait for it.
+    data, status = await asyncio.to_thread(_browse, path, ext_set, bool(query.get("start")))
+    return web.json_response(data, status=status)

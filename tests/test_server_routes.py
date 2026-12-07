@@ -6,6 +6,7 @@ import asyncio
 import json
 import ntpath
 import os
+import threading
 import types
 
 import pytest
@@ -95,6 +96,39 @@ def test_a_folder_that_cannot_be_read(renders, monkeypatch):
     monkeypatch.setattr(os, "listdir", denied)
     assert _browse(renders / "sub") == (403, {"error": f"Permission denied: {renders / 'sub'}"})
     assert _browse(renders / "sub", start="1")[1]["path"] == str(renders)
+
+
+def test_files_in_a_folder_that_cannot_be_listed(renders, monkeypatch):
+    """Mode 0111: the files can be reached but not listed. The response must not tell which of them exist."""
+    listdir = os.listdir
+
+    def denied(path):
+        if str(path) == str(renders):
+            raise PermissionError(path)
+        return listdir(path)
+
+    monkeypatch.setattr(os, "listdir", denied)
+    for name in ("b.exr", "note.txt", ".hidden.exr", "missing.exr"):
+        path = renders / name
+        assert _browse(path, extensions="exr") == (400, {"error": f"No such folder or selectable file: {path}"})
+        assert _browse(path, extensions="exr", start="1")[1]["path"] == str(renders.parent)
+    assert _browse(renders) == (403, {"error": f"Permission denied: {renders}"})
+
+
+@pytest.mark.parametrize("query", [{"path": ""}, {"path": "{renders}"}, {"path": "{renders}/gone/b.exr", "start": "1"}])
+def test_the_file_system_is_read_in_another_thread(renders, monkeypatch, query):
+    """An offline network share must not stop ComfyUI's event loop."""
+    threads = set()
+    for module, name in ((os.path, "isdir"), (os.path, "isfile"), (os, "listdir")):
+
+        def recorded(path, original=getattr(module, name)):
+            threads.add(threading.current_thread())
+            return original(path)
+
+        monkeypatch.setattr(module, name, recorded)
+    assert _browse(**{**query, "path": query["path"].format(renders=renders)})[0] == 200
+    assert threads
+    assert threading.current_thread() not in threads
 
 
 def test_a_relative_path_becomes_absolute(renders):

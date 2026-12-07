@@ -24,6 +24,11 @@ function formatSize(bytes) {
     return `${(bytes / 1073741824).toFixed(1)} GB`;
 }
 
+// Windows' "Copy as path" puts quotes around the path
+function unquote(path) {
+    return path.trim().replace(/^"(.*)"$/, "$1");
+}
+
 function clearChildren(el) {
     while (el.firstChild) {
         el.removeChild(el.firstChild);
@@ -117,6 +122,7 @@ function openFileBrowser({ startPath = "", extensions = "", title = "Browse", mo
     let currentPath = "";
     let parentPath = "";
     let listed = []; // what listContainer shows of currentPath
+    let latest = 0; // the number of the latest navigation; the results of earlier ones are ignored
 
     // Without a second slash after a root such as "/" or "C:\"
     const childPath = (name) => (currentPath ? currentPath.replace(/[\\/]$/, "") + "/" + name : name);
@@ -127,6 +133,7 @@ function openFileBrowser({ startPath = "", extensions = "", title = "Browse", mo
     }
 
     function close() {
+        latest++;
         document.body.removeChild(overlay);
         document.removeEventListener("keydown", onKey);
         onClose?.();
@@ -143,6 +150,7 @@ function openFileBrowser({ startPath = "", extensions = "", title = "Browse", mo
 
     // `pick`: choose the file when dirPath is one, instead of only marking it in its folder
     async function navigate(dirPath, { start = false, pick = false } = {}) {
+        const navigation = ++latest;
         errorEl.style.display = "none";
         clearChildren(listContainer);
 
@@ -153,7 +161,7 @@ function openFileBrowser({ startPath = "", extensions = "", title = "Browse", mo
 
         try {
             const data = await fetchDirectory(dirPath, extensions, start);
-            if (!overlay.isConnected) return; // closed while loading
+            if (navigation !== latest) return;
             currentPath = data.path || "";
             parentPath = data.parent || "";
             pathInput.value = currentPath;
@@ -218,6 +226,7 @@ function openFileBrowser({ startPath = "", extensions = "", title = "Browse", mo
             listed = [...listContainer.childNodes];
             selectedRow?.scrollIntoView({ block: "center" });
         } catch (err) {
+            if (navigation !== latest) return;
             // Stay in the folder that was open
             listContainer.replaceChildren(...listed);
             errorEl.textContent = err.message;
@@ -231,8 +240,7 @@ function openFileBrowser({ startPath = "", extensions = "", title = "Browse", mo
 
     pathInput.addEventListener("keydown", (e) => {
         if (e.key === "Enter") {
-            // Windows' "Copy as path" puts quotes around the path
-            navigate(pathInput.value.trim().replace(/^"(.*)"$/, "$1"), { pick: true });
+            navigate(unquote(pathInput.value), { pick: true });
         }
     });
 
@@ -392,7 +400,7 @@ function pathWidgetMouse(event, pos, node) {
     const config = this._browseConfig;
 
     openFileBrowser({
-        startPath: this.value || "",
+        startPath: unquote(this.value || ""),
         extensions: config.extensions,
         title: config.mode === "directory" ? "Select Folder" : "Select File",
         mode: config.mode,
