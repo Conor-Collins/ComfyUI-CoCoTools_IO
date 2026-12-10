@@ -1,6 +1,5 @@
 import os
 import logging
-from typing import List
 
 # Import centralized logging setup
 try:
@@ -14,8 +13,8 @@ logger = logging.getLogger(__name__)
 # Import EXR utilities
 try:
     from ..utils.exr_utils import ExrProcessor
-except ImportError:
-    raise ImportError("EXR utilities are required but not available. Please ensure utils are properly installed.")
+except ImportError as exc:
+    raise ImportError("EXR utilities are required but not available. Please ensure utils are properly installed.") from exc
 
 class LoadExr:
     @classmethod
@@ -31,6 +30,14 @@ class LoadExr:
                     "description": "Normalize image values to the 0-1 range"
                 })
             },
+            "optional": {
+                "window": (["display", "data+display"], {
+                    "default": "display",
+                    "tooltip": "Pixel frame of every output. display: the file's display window; overscan is cropped. "
+                               "data+display: the display window grown to hold every part's data window; keeps overscan. "
+                               "Pixels the file does not store are 0."
+                })
+            },
             "hidden": {
                 "node_id": "UNIQUE_ID",
                 "layer_data": "DICT"
@@ -39,12 +46,13 @@ class LoadExr:
 
     RETURN_TYPES = ("IMAGE", "MASK", "CRYPTOMATTE", "LAYERS", "STRING", "STRING", "STRING")
     RETURN_NAMES = ("image", "alpha", "cryptomatte", "layers", "layer names", "raw layer info", "metadata")
-    
+
     FUNCTION = "load_image"
     CATEGORY = "Image/EXR"
-    
+    HAS_INTERMEDIATE_OUTPUT = True  # ComfyUI sends the preview and badge data again on a cached run
+
     @classmethod
-    def IS_CHANGED(cls, image_path, normalize=False, **kwargs):
+    def IS_CHANGED(cls, image_path, normalize=False, window="display", **kwargs):
         """
         Smart caching based on file modification time and size.
         Only reload if file actually changed or parameters changed.
@@ -52,51 +60,40 @@ class LoadExr:
         try:
             if not os.path.isfile(image_path):
                 return float("NaN")  # File doesn't exist, always try to load
-            
+
             stat = os.stat(image_path)
-            # Create hash from file path, modification time, size, and normalize parameter
-            return f"{image_path}_{stat.st_mtime}_{stat.st_size}_{normalize}"
+            # Create hash from file path, modification time, size, and the parameters
+            return f"{image_path}_{stat.st_mtime}_{stat.st_size}_{normalize}_{window}"
         except Exception:
             # If we can't access file info, always try to load
             return float("NaN")
-    
-    def load_image(self, image_path: str, normalize: bool = False, 
-                   node_id: str = None, layer_data: dict = None, **kwargs) -> List:
+
+    def load_image(self, image_path: str, normalize: bool = False,
+                   node_id: str = None, layer_data: dict = None, window: str = "display", **kwargs) -> dict:
         """
-        Load a single EXR image with support for multiple layers/channel groups.
-        Returns:
-        - Base RGB image tensor (image)
-        - Alpha channel tensor (alpha)
-        - Dictionary of all cryptomatte layers as tensors (cryptomatte)
-        - Dictionary of all non-cryptomatte layers as tensors (layers)
-        - List of processed layer names matching keys in the returned dictionaries (layer names)
-        - List of raw channel names from the file (raw layer info)
-        - Metadata as JSON string (metadata)
+        Load a single EXR image with every part, layer and channel it holds.
+        Returns, with h and w the size of the pixel frame that `window` selects:
+        - image [1,h,w,3]: the first part with R, G, B, else with Y, else the file's first layer
+        - alpha [1,h,w]: that part's A, or 1 inside its data window when it has none
+        - cryptomatte: dict of float32 [1,h,w,C] tensors, from the file's cryptomatte metadata
+        - layers: dict of every other channel, [1,h,w] for 1 channel, [1,h,w,C] for more
+          (float32; int64 for uint channels; float64 for a mix)
+        - layer names: the sorted `layers` keys, then the `cryptomatte` keys as "crypto:<key>"
+        - raw layer info: list of all channel names in the file
+        - metadata: JSON string
         """
-        
+
         # Check for OIIO availability
         ExrProcessor.check_oiio_availability()
-            
+
         try:
             # Validate single image path
             if not os.path.isfile(image_path):
                 raise FileNotFoundError(f"Image not found: {image_path}")
-            
+
             # Use shared EXR processing functionality
-            return ExrProcessor.process_exr_data(image_path, normalize, node_id, layer_data)
-            
+            return ExrProcessor.process_exr_data(image_path, normalize, node_id, layer_data, window)
+
         except Exception as e:
-            logger.error(f"Error loading EXR file {image_path}: {str(e)}")
+            logger.error(f"Error loading EXR file {image_path}: {e!s}")
             raise
-
-
-
-
-
-
-
-
-
-
-
-
