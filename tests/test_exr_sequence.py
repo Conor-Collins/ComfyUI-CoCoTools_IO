@@ -227,6 +227,48 @@ def test_is_changed_notices_a_frame_rewritten_with_its_size_and_mtime(tmp_path, 
     assert LoadExrSequence.IS_CHANGED(sequence.pattern, 1, 5, 1) != key
 
 
+def test_is_changed_follows_the_manifest_sidecar_of_each_frame(tmp_path):
+    """T41 review: the key held each frame's own file only, so a new, changed or deleted manif_file sidecar kept
+    the old manifest in the metadata."""
+    LoadExrSequence = import_pack("modules.load_exr_sequence").LoadExrSequence
+    attributes = {"cryptomatte/a/name": "Id", "cryptomatte/a/manif_file": "ids.json"}
+    channels = (*RGB, *(f"Id00.{c}" for c in RGBA))
+    part = ExrPart(pattern_values(len(channels)), channels, "float", attributes=attributes)
+    pattern, sidecar = _write(tmp_path, {1: part, 2: part}), tmp_path / "ids.json"
+
+    def state():
+        manifest = _load(pattern, 1, 2).metadata["cryptomatte"]["Id"]["manifest"]
+        return LoadExrSequence.IS_CHANGED(str(pattern), 1, 2, 1), manifest
+
+    missing = state()
+    assert missing[1] is None
+    sidecar.write_text('{"cube": "3f800000"}')
+    created = state()
+    rewrite_keeping_size_and_mtime(sidecar, b'{"cone": "3f800000"}')
+    rewritten = state()
+    sidecar.unlink()
+    assert [manifest for _, manifest in (created, rewritten)] == [{"cube": "3f800000"}, {"cone": "3f800000"}]
+    assert len({missing[0], created[0], rewritten[0]}) == 3
+    assert state() == missing
+
+
+def test_is_changed_keys_a_frame_it_cannot_read_by_its_file(tmp_path):
+    """Frame 3's header cannot be read: it counts by its file alone, which still notices a rewrite, rather than
+    making the whole key NaN. Frame 6, which is not there, counts as "missing"."""
+    LoadExrSequence = import_pack("modules.load_exr_sequence").LoadExrSequence
+    exr_utils = import_pack("utils.exr_utils")
+    sequence = seq_exrs(tmp_path)
+    with pytest.raises(OSError):
+        import_pack("utils.exr_read").read_parts(sequence.frames[3])
+    key = LoadExrSequence.IS_CHANGED(sequence.pattern, 1, 7, 1)
+    frames = {frame: exr_utils.source_signature(path) for frame, path in sequence.frames.items() if frame != 3}
+    frames.update({3: exr_utils.file_signature(sequence.frames[3]), 6: "missing"})
+    assert key.endswith("_".join(frames[frame] for frame in range(1, 8)))
+    rewrite_keeping_size_and_mtime(sequence.frames[3], sequence.frames[3].read_bytes())
+    rewritten = LoadExrSequence.IS_CHANGED(sequence.pattern, 1, 7, 1)
+    assert rewritten == rewritten != key  # not NaN, and changed
+
+
 def test_invalid_inputs_raise_and_are_not_failed_frames(tmp_path):
     pattern = seq_sameres_exrs(tmp_path).pattern
     with pytest.raises(ValueError, match="window mode is one of"):

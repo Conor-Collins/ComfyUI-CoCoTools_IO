@@ -175,6 +175,8 @@ def file_signature(path) -> str:
     nanoseconds: a rewrite in place changes ``st_ctime_ns`` even when it keeps
     the size and lands in the same modification-time tick (or sets the
     modification time back), and a file replaced by another has a new inode.
+    Two rewrites in place that keep the size, both within one tick of the
+    kernel's coarse clock (a few milliseconds), can still leave the same signature.
     """
     try:
         info = os.stat(path)

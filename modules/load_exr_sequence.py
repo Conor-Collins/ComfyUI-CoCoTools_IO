@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 # Import EXR and sequence utilities
 try:
-    from ..utils.exr_utils import ExrProcessor, file_signature, metadata_json
+    from ..utils.exr_utils import ExrProcessor, file_signature, metadata_json, source_signature
     from ..utils.exr_sequence import load_exr_sequence
     from ..utils.sequence_utils import SequenceHandler
     from ..utils.debug_utils import debug_log, format_tensor_info
@@ -85,15 +85,15 @@ class LoadExrSequence:
     def IS_CHANGED(cls, sequence_path, start_frame, end_frame, frame_step, normalize=False,
                    window="display", missing_frame_fill="magenta", **kwargs):
         """
-        Smart caching based on file modification times and sequence parameters.
-        Only reload if files actually changed, appeared or disappeared, or parameters changed.
+        Reload only when an input changed, or a frame or a cryptomatte manifest sidecar a frame names
+        (manif_file) changed, appeared or went away; see _frame_signature.
         """
         try:
             start_frame, end_frame, frame_step = SequenceHandler.validate_sequence_parameters(
                 start_frame, end_frame, frame_step
             )
             paths = cls._frame_paths(sequence_path, start_frame, end_frame, frame_step)
-            file_stats = [file_signature(path) for path in paths]
+            file_stats = [cls._frame_signature(path) for path in paths]
             if set(file_stats) == {"missing"}:
                 return float("NaN")  # No files found, always try
 
@@ -102,6 +102,22 @@ class LoadExrSequence:
         except Exception:
             # If anything goes wrong, always try to load
             return float("NaN")
+
+    @staticmethod
+    def _frame_signature(path) -> str:
+        """One frame's part of the key: its source_signature (the file and its sidecars).
+
+        A frame whose header cannot be read counts by its file alone, and a
+        frame that is not there is "missing", so that one bad frame does not
+        make the whole key NaN (which reruns the node every time).
+        """
+        signature = file_signature(path)
+        if signature == "missing":
+            return signature
+        try:
+            return source_signature(path)
+        except (OSError, ValueError):  # what read_parts raises for a file it cannot read
+            return signature
 
     @staticmethod
     def _frame_paths(sequence_path, start_frame, end_frame, frame_step):

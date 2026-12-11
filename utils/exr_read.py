@@ -215,13 +215,31 @@ def _paste(plane: np.ndarray, plane_window: Window, out: np.ndarray, window: Win
 # long as all 56. So each read takes every channel (of one kind, see
 # _channel_runs), and a large part is read in bands of rows, so that its buffer
 # stays small: the peak is the output plus one band, of about READ_BYTES, or of
-# one row of chunks where that is larger.
+# one row of chunks where that is larger (up to 256 scan lines, or a row of tiles).
 READ_BYTES = 64 * 2**20
 
-# A band of a scan-line part is a multiple of this many rows: 256 is a multiple
-# of every OpenEXR compression's scan lines per chunk (1, 16, 32 or 256), so no
-# chunk is split between two reads. A tiled part's bands are whole rows of tiles.
-SCANLINE_BAND_ROWS = 256
+# Scan lines per chunk of each compression, as OpenImageIO names it. Measured
+# from the chunk tables of files written by OpenEXR 3.5.5 and by OpenImageIO
+# 3.2.3 (OpenEXR 3.5.2); ZSTD is 1 in both. A band of a scan-line part is a
+# multiple of its compression's value, so no chunk is split between two reads.
+# A tiled part's bands are whole rows of tiles.
+SCANLINES_PER_CHUNK = {
+    "none": 1,
+    "rle": 1,
+    "zips": 1,
+    "zstd": 1,
+    "zip": 16,
+    "pxr24": 16,
+    "piz": 32,
+    "b44": 32,
+    "b44a": 32,
+    "dwaa": 32,
+    "htj2k32": 32,
+    "dwab": 256,
+    "htj2k256": 256,
+}
+# For a compression not in the table: a multiple of every value above.
+UNKNOWN_SCANLINES_PER_CHUNK = 256
 
 
 def _channel_runs(channels: Sequence[Channel]) -> Iterable[tuple[int, int, bool]]:
@@ -240,13 +258,32 @@ def _channel_runs(channels: Sequence[Channel]) -> Iterable[tuple[int, int, bool]
         begin = end
 
 
-def _bands(part: Part, channels: int) -> Iterable[Window]:
-    """The bands of rows a part is read in, top to bottom: whole chunks, about READ_BYTES of ``channels`` each."""
+def _chunk_rows(part: Part) -> int:
+    """The rows of one row of chunks: a tile's height, or the scan lines per chunk of the part's compression."""
+    if part.tile_height:
+        return part.tile_height
+    compression = str(part.attributes.get("compression", "")).split(":")[0].lower()
+    return SCANLINES_PER_CHUNK.get(compression, UNKNOWN_SCANLINES_PER_CHUNK)
+
+
+def _bands(part: Part, channels: int, window: Window) -> Iterable[Window]:
+    """The bands of rows a part is read in, top to bottom: about READ_BYTES of ``channels`` each.
+
+    The bands are whole chunks (chunks start at the top of the data window) and
+    cover only the chunks that hold rows of ``window``: none if the data window
+    lies outside it.
+    """
     data = part.data_window
-    step = part.tile_height or SCANLINE_BAND_ROWS
+    if data.x_end <= window.x or window.x_end <= data.x or data.y_end <= window.y or window.y_end <= data.y:
+        return
+    step = _chunk_rows(part)
+    top = max(data.y, window.y)
+    top -= (top - data.y) % step
+    bottom = min(data.y_end, window.y_end)
+    bottom = min(data.y_end, bottom + (data.y - bottom) % step)
     rows = max(READ_BYTES // (data.width * channels * 4) // step, 1) * step  # 4 bytes: float32 or uint32
-    for top in range(data.y, data.y_end, rows):
-        yield Window(data.x, top, data.width, min(rows, data.y_end - top))
+    for y in range(top, bottom, rows):
+        yield Window(data.x, y, data.width, min(rows, bottom - y))
 
 
 def _read_band(inp, path, part: Part, band: Window, begin: int, end: int, is_uint: bool) -> np.ndarray:
@@ -275,13 +312,14 @@ def _read_band(inp, path, part: Part, band: Window, begin: int, end: int, is_uin
 def _read_native(inp, path, part: Part, window: Window | None) -> dict[str, np.ndarray]:
     """The part's channels, float32 for half and float, int64 for uint, placed into ``window`` if given.
 
-    Every stored chunk is decoded once for each run of ``_channel_runs``
-    (once in all, unless the part mixes uint with half or float).
+    Every stored chunk that holds rows of ``window`` is decoded once for each
+    run of ``_channel_runs`` (once in all, unless the part mixes uint with half
+    or float); the other chunks are not read.
     """
     frame = part.data_window if window is None else window
     planes = {channel.name: np.zeros((frame.height, frame.width), channel.dtype) for channel in part.channels}
     runs = list(_channel_runs(part.channels))
-    for band in _bands(part, max((end - begin for begin, end, _ in runs), default=1)):
+    for band in _bands(part, max((end - begin for begin, end, _ in runs), default=1), frame):
         for begin, end, is_uint in runs:
             pixels = _read_band(inp, path, part, band, begin, end, is_uint)
             for offset, channel in enumerate(part.channels[begin:end]):

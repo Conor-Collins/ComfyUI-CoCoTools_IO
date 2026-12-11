@@ -16,7 +16,9 @@ assertions at the plane level.
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import struct
 import tracemalloc
 
 import numpy as np
@@ -598,9 +600,8 @@ class _RecordingInput:
 
 
 def _recorded_reads(exr_read, monkeypatch, read):
-    """``read()``'s result and the reads it made, each band 16 rows (a zip chunk; 16x16 tiles)."""
+    """``read()``'s result and the reads it made, each band one row of chunks (16 rows of zip; 16x16 tiles)."""
     monkeypatch.setattr(exr_read, "READ_BYTES", 1, raising=False)  # not raising: a reader without bands fails below
-    monkeypatch.setattr(exr_read, "SCANLINE_BAND_ROWS", 16, raising=False)
     opened = []
     real_open = exr_read._open
     monkeypatch.setattr(exr_read, "_open", lambda path: opened.append(_RecordingInput(real_open(path))) or opened[-1])
@@ -613,7 +614,8 @@ def _recorded_reads(exr_read, monkeypatch, read):
 def test_each_part_is_read_once_with_all_its_channels(tmp_path, exr_read, monkeypatch, tile, window):
     """A read decodes the chunks it touches with all the part's channels, however few it asks for (T41: one read
     per 4 channels made img/exr/multichannel.exr 10 times slower). So each read takes every channel, and every row
-    is read once: bands of whole chunks, top to bottom, from the top of the data window."""
+    is read once: bands of whole chunks, top to bottom, from the top of the data window to the last chunk holding
+    rows of the window."""
     names = tuple(f"c{k:02d}" for k in range(10))
     parts = [
         ExrPart(pattern_values(10, 100, 40), names, "half", tile=tile, origin=(3, -5), display_window=(0, 0, 40, 90)),
@@ -621,9 +623,11 @@ def test_each_part_is_read_once_with_all_its_channels(tmp_path, exr_read, monkey
     ]
     path = write_exr(tmp_path / "wide.exr", *parts)
     placed, reads = _recorded_reads(exr_read, monkeypatch, lambda: exr_read.read_placed(path, window))
-    for index, (top, rows, channels) in enumerate([(-5, 100, 10), (0, 90, 2)]):
+    # Part 0's rows 91 to 94 are a chunk of their own (its chunks start at row -5), below the display window.
+    part_0_bottom = 91 if window == "display" else 95
+    for index, (top, bottom, channels) in enumerate([(-5, part_0_bottom, 10), (0, 90, 2)]):
         part_reads = [read[1:] for read in reads if read[0] == index]
-        bands = [(begin, min(begin + 16, top + rows)) for begin in range(top, top + rows, 16)]
+        bands = [(begin, min(begin + 16, bottom)) for begin in range(top, bottom, 16)]
         assert part_reads == [(*band, 0, channels) for band in bands], f"part {index}"
     frame = (0, -5, 43, 100) if window == "data+display" else (0, 0, 40, 90)
     for index, part in enumerate(parts):
@@ -659,28 +663,35 @@ def test_part_mixing_kinds_is_read_once_per_run_of_one_kind(tmp_path, exr_read, 
 
 
 @pytest.mark.parametrize(
-    ("origin", "display_window", "tile"),
+    ("origin", "display_window", "tile", "compression", "band_rows"),
     [
-        ((0, 0), (0, 0, 128, 96), None),
-        ((3, -2), (0, 0, 128, 96), None),
-        ((-32, -24), (0, 0, 64, 48), None),
-        ((3, -2), (0, 0, 128, 96), (16, 16)),
+        ((0, 0), (0, 0, 128, 96), None, "zip", 16),
+        ((3, -2), (0, 0, 128, 96), None, "zip", 16),
+        ((-32, -24), (0, 0, 64, 48), None, "zip", 16),
+        ((3, -2), (0, 0, 128, 96), (16, 16), "zip", 16),
+        ((0, 0), (0, 0, 128, 96), None, "zips", 8),
+        ((3, -2), (0, 0, 128, 96), None, "piz", 32),
     ],
-    ids=["data window = display", "placed", "cropped to the display window", "tiled"],
+    ids=["data window = display", "placed", "cropped to the display window", "tiled", "zips", "piz"],
 )
-def test_read_peak_is_the_output_plus_one_band(tmp_path, exr_read, monkeypatch, origin, display_window, tile):
-    """Each band's buffer is freed before the next read, so the peak is the output plus one band.
+def test_read_peak_is_the_output_plus_one_band(
+    tmp_path, exr_read, monkeypatch, origin, display_window, tile, compression, band_rows
+):
+    """Each band's buffer is freed before the next read, so the peak is the output plus one band of about
+    READ_BYTES, in whole chunks (16 scan lines of zip, 1 of zips, 32 of piz, or a row of tiles).
 
     Cropping makes each placed plane smaller than its share of the band; that
     is the case where a buffer kept alive during the next read raises the peak.
+    Bands of a multiple of 256 scan lines, whatever the compression (T41 round
+    1), held the whole part here: 12 times READ_BYTES for zips.
     """
     height, width, nchannels = 96, 128, 24
     pixels = pattern_values(nchannels, height, width)
     names = tuple(f"c{k:02d}" for k in range(nchannels))
-    part = ExrPart(pixels, names, "float", tile=tile, origin=origin, display_window=display_window)
+    part = ExrPart(pixels, names, "float", compression, tile=tile, origin=origin, display_window=display_window)
     path = write_exr(tmp_path / "wide.exr", part)
-    monkeypatch.setattr(exr_read, "READ_BYTES", 1)  # one chunk row per band: 16 rows of zip, or of 16x16 tiles
-    monkeypatch.setattr(exr_read, "SCANLINE_BAND_ROWS", 16)
+    one_band = band_rows * width * nchannels * 4
+    monkeypatch.setattr(exr_read, "READ_BYTES", one_band)
     # Measure from here even if tracemalloc is already on (PYTHONTRACEMALLOC, -X tracemalloc),
     # and leave the caller's tracing as it was.
     was_tracing = tracemalloc.is_tracing()
@@ -695,9 +706,101 @@ def test_read_peak_is_the_output_plus_one_band(tmp_path, exr_read, monkeypatch, 
         if not was_tracing:
             tracemalloc.stop()
     output = sum(plane.nbytes for plane in placed.planes.values())
-    one_band = 16 * width * nchannels * 4
     assert output == nchannels * display_window[2] * display_window[3] * 4
     assert peak - output <= 1.5 * one_band, f"peak {peak} = output {output} + {peak - output}; one band is {one_band}"
+
+
+def _lines_per_chunk(path):
+    """(chunks, scan lines per chunk) of a one-part scan-line EXR file, from its chunk table."""
+    data = path.read_bytes()
+    position = 8  # magic number and version
+    while data[position] != 0:  # attributes: name, type, size, value; a 0 byte ends the header
+        name_end = data.index(b"\0", position)
+        type_end = data.index(b"\0", name_end + 1)
+        (size,) = struct.unpack_from("<i", data, type_end + 1)
+        position = type_end + 5 + size
+    table = position + 1
+    (first_chunk,) = struct.unpack_from("<Q", data, table)
+    chunks = (first_chunk - table) // 8
+    offsets = struct.unpack_from(f"<{chunks}Q", data, table)
+    first_rows = [struct.unpack_from("<i", data, offset)[0] for offset in offsets[:2]]
+    return chunks, first_rows[1] - first_rows[0]
+
+
+COMPRESSIONS = tuple("none rle zips zstd zip pxr24 piz b44 b44a dwaa htj2k32 dwab htj2k256".split())
+
+
+@pytest.mark.parametrize("compression", COMPRESSIONS)
+def test_scanlines_per_chunk_are_the_files_own(tmp_path, exr_read, compression):
+    """The table holds the scan lines per chunk of the files OpenImageIO writes, each compression's."""
+    assert sorted(exr_read.SCANLINES_PER_CHUNK) == sorted(COMPRESSIONS)
+    path = write_exr(tmp_path / f"{compression}.exr", ExrPart(pattern_values(1, 600, 8), ("Y",), "half", compression))
+    assert read_exr_header(path)[0]["compression"] == compression
+    lines = exr_read.SCANLINES_PER_CHUNK[compression]
+    assert _lines_per_chunk(path) == (-(-600 // lines), lines)
+    assert exr_read.UNKNOWN_SCANLINES_PER_CHUNK % lines == 0
+
+
+@pytest.mark.parametrize(
+    ("compression", "rows"),
+    [
+        ("none", 78),
+        ("zips", 78),
+        ("zstd", 78),
+        ("zip", 64),
+        ("pxr24", 64),
+        ("piz", 64),
+        ("dwaa", 64),
+        ("dwab", 256),
+        ("htj2k256", 256),
+        ("no such compression", 256),
+    ],
+)
+def test_bands_of_a_wide_part_hold_about_read_bytes(exr_read, compression, rows):
+    """A 3840-wide part of 56 channels: 78 rows of 860160 bytes are just under READ_BYTES (64 MiB). Bands are a
+    multiple of the compression's scan lines per chunk, or of 256 when it is unknown; 256 rows hold 220 MB."""
+    channels = tuple(exr_read.Channel(f"c{k:02d}", "half") for k in range(56))
+    data = exr_read.Window(0, -7, 3840, 2160)
+    part = exr_read.Part(0, None, None, data, data, channels, {"compression": compression})
+    bands = list(exr_read._bands(part, 56, data))
+    assert [(band.x, band.width) for band in bands] == [(0, 3840)] * len(bands)
+    assert [band.y for band in bands] == list(range(-7, 2153, rows))
+    assert [band.height for band in bands] == [rows] * (len(bands) - 1) + [2160 - rows * (len(bands) - 1)]
+    assert rows * 3840 * 56 * 4 <= exr_read.READ_BYTES or rows == 256
+
+
+@pytest.mark.parametrize("tile", [None, (16, 16)], ids=["scan lines", "tiles"])
+def test_chunks_outside_the_window_are_not_read(tmp_path, exr_read, monkeypatch, tile):
+    """Only the chunks holding rows of the window are read (whole chunks, counted from the top of the data window);
+    a part whose data window lies outside the window is not read at all. The pixels are the same."""
+    parts = [
+        ExrPart(pattern_values(3, 200, 32), ("R", "G", "B"), "half", tile=tile, origin=(0, -40)),
+        ExrPart(pattern_values(2, 20, 32) + 3, ("u", "v"), "float", tile=tile, origin=(0, 70)),
+        ExrPart(pattern_values(2, 20, 32) + 5, ("s", "t"), "float", tile=tile, origin=(40, 10)),
+    ]
+    parts = [dataclasses.replace(part, display_window=(0, 0, 32, 64)) for part in parts]
+    path = write_exr(tmp_path / "overscan.exr", *parts)
+    placed, reads = _recorded_reads(exr_read, monkeypatch, lambda: exr_read.read_placed(path))
+    assert reads == [(0, top, top + 16, 0, 3) for top in range(-8, 72, 16)]  # rows 0 to 63 lie in chunks -8 to 71
+    for index, part in enumerate(parts):
+        for name, plane in _reference_planes(path, index).items():
+            _assert_same(placed.planes[(index, name)], _by_hand(plane, part.origin, (0, 0, 32, 64)), name)
+    union, all_reads = _recorded_reads(exr_read, monkeypatch, lambda: exr_read.read_placed(path, "data+display"))
+    assert {read[0] for read in all_reads} == {0, 1, 2}
+    assert union.window == exr_read.Window(0, -40, 72, 200)
+
+
+def test_damage_outside_the_window_is_not_read(tmp_path, exr_read):
+    """A file cut inside chunks that hold no row of the window loads; read with a window holding them, it raises."""
+    pixels = pattern_values(3, 200, 32)
+    part = ExrPart(pixels, ("R", "G", "B"), "half", "none", display_window=(0, 0, 32, 64))
+    path = write_exr(tmp_path / "cut.exr", part)
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) - 100 * (8 + 32 * 3 * 2)])  # rows 100 to 199 are cut
+    placed = exr_read.read_placed(path)
+    _assert_same(placed.planes[(0, "G")], as_pixel_type(pixels[:64, :, 1], "half").astype(np.float32), "G")
+    with pytest.raises(OSError, match="cannot read part 0"):
+        exr_read.read_placed(path, "data+display")
 
 
 def test_damaged_tiled_part_names_the_damage(tmp_path, exr_read):
