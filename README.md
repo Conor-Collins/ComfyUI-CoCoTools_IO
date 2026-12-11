@@ -69,7 +69,7 @@ git checkout beta
 
 To open one, drag its JSON file from `workflows/` onto the ComfyUI canvas. Its Notes say how to try it with this pack's own test media.
 
-- **`coco_load_EXR_layers.json`** — Load EXR, then Load EXR Layer by Name to pull out a colour layer, a depth layer and a single-channel mask, with colourspace conversion and depth normalization for viewing.
+- **`coco_load_EXR_layers.json`** — Load EXR, then Load EXR Layer by Name to pull out a color layer, a depth layer and a single-channel mask, with colorspace conversion and depth normalization for viewing.
 - **`cocotools_Load_EXR_Sequences.json`** — Load EXR Sequence with a `####` frame pattern, reading the beauty and a depth layer across frames, with missing-frame fill.
 
 ## Path Tokens (Image Saver)
