@@ -105,6 +105,13 @@ GUIDE_COLOURS = {
 }
 
 
+def _colour(frame):
+    """The (H, W, 3) colour of an (H, W, C) image: one channel is grey, and two are grey and alpha."""
+    if frame.shape[2] < 3:
+        return np.repeat(frame[:, :, :1], 3, axis=2)
+    return frame[:, :, :3]
+
+
 def _positions(pixels, color_model):
     """Scope positions of (N, 3) RGB pixels, as rounded x and y lists."""
     x, y = CONVERTERS[color_model](np.asarray(pixels, dtype=np.float64).reshape(-1, 3))
@@ -124,7 +131,11 @@ class VectorscopeNode(io.ComfyNode):
             is_output_node=True,
             inputs=[
                 io.Image.Input("image", tooltip="Image tensor to analyze"),
-                io.Combo.Input("color_model", options=["YCbCr", "HSV", "CIE xy"], default="YCbCr", tooltip="Color model for vectorscope display"),
+                io.Combo.Input("color_model", options=["YCbCr", "HSV", "CIE xy"], default="YCbCr", tooltip=(
+                    "YCbCr: Rec.709 Cb and Cr, like a video vectorscope. Expects display-encoded values, such as sRGB or Rec.709 video. "
+                    "HSV: hue and saturation of the values as they are. "
+                    "CIE xy: chromaticity. Expects linear sRGB (Rec.709 primaries); other colour spaces land in the wrong place."
+                )),
                 io.Int.Input("sample_count", default=50000, min=5000, max=200000, tooltip="Maximum number of scatter points"),
             ],
             outputs=[],
@@ -135,13 +146,7 @@ class VectorscopeNode(io.ComfyNode):
         try:
             frame = image[0].float().cpu().numpy()
             height, width, channels = frame.shape
-
-            if channels < 3:
-                debug_log(logger, "warning", f"Vectorscope requires at least 3 channels, got {channels}")
-                frame = np.repeat(frame, 3 // channels + 1, axis=2)[:, :, :3]
-                channels = 3
-
-            pixels = frame.reshape(-1, channels)[:, :3]
+            pixels = _colour(frame).reshape(-1, 3)
 
             # A colour with NaN or infinity has no position, and JSON has no such numbers.
             finite = np.isfinite(pixels).all(axis=1)

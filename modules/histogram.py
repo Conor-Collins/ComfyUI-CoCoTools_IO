@@ -40,16 +40,12 @@ class HistogramNode(io.ComfyNode):
     def execute(cls, image, num_bins=256) -> io.NodeOutput:
         try:
             frame = image[0].float().cpu().numpy()
-            height, width, channels = frame.shape
-            original_channels = channels
-
-            if channels < 3:
-                debug_log(logger, "warning", f"Histogram requires at least 3 channels, got {channels}")
-                frame = np.repeat(frame, 3 // channels + 1, axis=2)[:, :, :3]
-                channels = 3
+            height, width, original_channels = frame.shape
+            rgb, alpha = _rgb_and_alpha(frame)
+            shown = rgb if alpha is None else np.dstack([rgb, alpha])
 
             # NaN and infinity fit in no bin, and JSON has no such numbers.
-            finite_values = _finite(frame)
+            finite_values = _finite(shown)
             if finite_values.size:
                 data_min = float(finite_values.min())
                 data_max = float(finite_values.max())
@@ -60,8 +56,8 @@ class HistogramNode(io.ComfyNode):
             bin_range = (min(data_min, 0.0), max(data_max, 1.0))
 
             # Integer files hold only values from 0 to 1.
-            is_integer_range = finite_values.size == frame.size and data_min >= 0.0 and data_max <= 1.0
-            bit_depth = _estimate_bit_depth(frame) if is_integer_range else 32
+            is_integer_range = finite_values.size == shown.size and data_min >= 0.0 and data_max <= 1.0
+            bit_depth = _estimate_bit_depth(rgb) if is_integer_range else 32
 
             result = {
                 "image_info": {
@@ -74,36 +70,36 @@ class HistogramNode(io.ComfyNode):
                 }
             }
 
-            channel_names = ["red", "green", "blue"]
-            if channels == 4:
-                channel_names.append("alpha")
+            planes = {"red": rgb[:, :, 0], "green": rgb[:, :, 1], "blue": rgb[:, :, 2]}
+            if alpha is not None:
+                planes["alpha"] = alpha
 
             stats = {}
-            for i, name in enumerate(channel_names):
-                ch = _finite(frame[:, :, i])
+            for name, plane in planes.items():
+                ch = _finite(plane)
                 counts, bin_edges = _bin_counts(ch, num_bins, bin_range)
                 result[name] = counts.tolist()
                 stats[name] = _compute_channel_stats(ch, height * width)
 
             result["bins"] = [round(float(b), 6) for b in bin_edges]
 
-            # The weights add up to 1, so a luminance outside the data's range is a rounding error,
-            # and would fall out of the last bin.
-            rgb = frame[:, :, :3]
-            rgb = rgb[np.isfinite(rgb).all(axis=2)].astype(np.float64)
-            lum = (rgb @ (0.2126, 0.7152, 0.0722)).clip(data_min, data_max).astype(np.float32)
+            # No luminance falls outside the bins: each lies between its pixel's lowest and highest
+            # channel, because the weights add up to exactly 1 in float64, and float64's rounding
+            # errors are far below float32's.
+            finite_rgb = rgb[np.isfinite(rgb).all(axis=2)].astype(np.float64)
+            lum = (finite_rgb @ (0.2126, 0.7152, 0.0722)).astype(np.float32)
             lum_counts, _ = _bin_counts(lum, num_bins, bin_range)
             result["luminance"] = lum_counts.tolist()
             stats["luminance"] = _compute_channel_stats(lum, height * width)
 
-            if channels < 4:
+            if alpha is None:
                 result["alpha"] = None
                 stats["alpha"] = None
 
             result["stats"] = stats
 
             debug_log(logger, "debug",
-                      f"Histogram computed: {width}x{height}, {channels}ch, range=[{data_min:.4f}, {data_max:.4f}]")
+                      f"Histogram computed: {width}x{height}, {original_channels}ch, range=[{data_min:.4f}, {data_max:.4f}]")
 
             return io.NodeOutput(ui={"histogram_data": [result]})
 
@@ -128,31 +124,43 @@ def _bin_counts(values, num_bins, bin_range):
     return np.histogram(values, bins=num_bins, range=bin_range)
 
 
-def _estimate_bit_depth(frame):
-    """Estimate the source bit depth of a normalized float32 image tensor.
+def _rgb_and_alpha(frame):
+    """The (H, W, 3) colour of an (H, W, C) image, and its (H, W) alpha or None.
 
-    Samples pixel values and checks whether they snap to discrete levels
-    consistent with 8-bit (256), 16-bit (65536), or continuous 32-bit float data.
+    One channel is grey, and two are grey and alpha: the grey goes to red, green and blue.
     """
-    flat = frame[:, :, 0].ravel()
+    channels = frame.shape[2]
+    if channels < 3:
+        alpha = frame[:, :, 1] if channels == 2 else None
+        return np.repeat(frame[:, :, :1], 3, axis=2), alpha
+    return frame[:, :, :3], frame[:, :, 3] if channels > 3 else None
+
+
+def _estimate_bit_depth(rgb):
+    """The bit depth of an image file the colour values from 0 to 1 could have come from.
+
+    8 or 16 when every value is on a level of that many bits and they use more than one
+    level; None when they are all on one and the same 16-bit level, which every depth can
+    hold; 32 (float) otherwise. Large images are judged on a sample, and their lowest and
+    highest values.
+    """
+    flat = rgb.ravel()
     max_samples = 100000
     if len(flat) > max_samples:
         indices = np.linspace(0, len(flat) - 1, max_samples, dtype=int)
-        flat = flat[indices]
+        flat = np.concatenate([flat[indices], [flat.min(), flat.max()]])
+    # Scaled in float32, a value near 1 would be up to 0.002 off its 16-bit level.
+    flat = flat.astype(np.float64)
 
-    # Check 8-bit: values should be multiples of 1/255
-    scaled_8 = flat * 255.0
-    residuals_8 = np.abs(scaled_8 - np.round(scaled_8))
-    if np.max(residuals_8) < 0.01:
-        return 8
-
-    # Check 16-bit: values should be multiples of 1/65535
-    scaled_16 = flat * 65535.0
-    residuals_16 = np.abs(scaled_16 - np.round(scaled_16))
-    if np.max(residuals_16) < 0.01:
-        return 16
-
-    return 32
+    on_one_level = False
+    for bits in (8, 16):
+        scaled = flat * (2**bits - 1)
+        levels = np.round(scaled)
+        if np.max(np.abs(scaled - levels)) < 0.01:
+            if levels.min() < levels.max():
+                return bits
+            on_one_level = bits == 16
+    return None if on_one_level else 32
 
 
 def _compute_channel_stats(channel_data, total_pixels):

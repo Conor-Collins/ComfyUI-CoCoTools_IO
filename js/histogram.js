@@ -286,11 +286,10 @@ app.registerExtension({
                 else statKeys = [mode];
 
                 // Average clip across displayed channels
-                let clipLow = 0, clipHigh = 0, count = 0, nonFinite = 0;
+                let clipLow = 0, clipHigh = 0, count = 0;
                 for (const key of statKeys) {
                     const s = data.stats[key];
                     if (!s) continue;
-                    nonFinite += s.non_finite;
                     if (s.clip_low === null) continue; // no finite values
                     clipLow += s.clip_low;
                     clipHigh += s.clip_high;
@@ -303,6 +302,11 @@ app.registerExtension({
                 this._histClipSpan.textContent =
                     count > 0 ? "Clip: " + clipLow.toFixed(1) + "%/" + clipHigh.toFixed(1) + "%" : "Clip: --";
 
+                // Pixels left out, not values: a pixel counts once, whichever of the shown channels are
+                // NaN or infinity. The luminance leaves out every pixel with such a colour channel.
+                const pixelKey = mode === "rgb" || mode === "unified" ? "luminance" : mode;
+                const nonFinite = data.stats[pixelKey]?.non_finite ?? 0;
+
                 // Show first channel stats in detail
                 const primary = data.stats[statKeys[0]];
                 if (primary) {
@@ -310,7 +314,7 @@ app.registerExtension({
                         "Mean: " + formatStat(primary.mean) + "  StdDev: " + formatStat(primary.stddev) + "  Median: " + formatStat(primary.median);
                     this._histStatsLine2.textContent =
                         "P5: " + formatStat(primary.p5) + "  P95: " + formatStat(primary.p95) +
-                        (nonFinite ? "  NaN/Inf left out: " + nonFinite : "");
+                        (nonFinite ? "  NaN/Inf left out: " + nonFinite + " px" : "");
                 }
             };
 

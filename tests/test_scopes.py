@@ -259,7 +259,7 @@ def _draw_histogram(tmp_path, pixels):
 def test_histogram_shows_how_many_values_it_left_out(tmp_path):
     _, texts = _draw_histogram(tmp_path, [(0.5, NAN, INF), (0.5, 0.5, 0.5)])
     assert "Range: [0.5000 - 0.5000]" in texts
-    assert "NaN/Inf left out: 2" in texts
+    assert "NaN/Inf left out: 1 px" in texts
     _, texts = _draw_histogram(tmp_path, [(0.5, 0.5, 0.5)])
     assert "NaN" not in texts
 
@@ -267,7 +267,7 @@ def test_histogram_shows_how_many_values_it_left_out(tmp_path):
 def test_histogram_without_any_finite_value(tmp_path):
     result, texts = _draw_histogram(tmp_path, [(NAN, INF, -INF)] * 4)
     assert any(item.get("text") == "Only NaN or infinity" for item in result["drawn"])
-    for text in ("Range: --", "Clip: --", "Mean: N/A", "NaN/Inf left out: 12"):
+    for text in ("Range: --", "Clip: --", "Mean: N/A", "NaN/Inf left out: 4 px"):
         assert text in texts
 
 
@@ -275,7 +275,7 @@ def test_histogram_shows_the_channels_that_have_finite_values(tmp_path):
     result, texts = _draw_histogram(tmp_path, [(NAN, 1.0, 0.5)] * 4)
     assert any(item["kind"] == "line" and item["y"] == 0 for item in result["drawn"])
     assert "Clip: 0.0%/50.0%" in texts
-    assert "NaN/Inf left out: 4" in texts
+    assert "NaN/Inf left out: 4 px" in texts
 
 
 @pytest.mark.parametrize("values", [(-FLOAT_MAX, FLOAT_MAX), (0.0, FLOAT_MAX), (-2.0, 16.0), (1.7, 1.7), (0.1, 0.7)])
@@ -300,8 +300,20 @@ def test_histogram_gives_each_8_bit_level_its_own_bin(bins):
     ("levels", "bit_depth"),
     [
         (np.arange(256) / 255, 8),
+        (np.array([0.0, 1.0]), 8),
         (np.arange(65536) / 65535, 16),
+        # Within 0.01 of 8-bit level 0, but on 16-bit levels.
+        (np.arange(3) / 65535, 16),
         (np.linspace(0.11, 0.9, 50), 32),
+        # 0.05 of a level off the 8-bit levels, and 0.15 off the 16-bit ones.
+        ((np.arange(0, 255, 5) + 0.05) / 255, 32),
+        # 0.3 of a level off the 16-bit levels.
+        ((np.arange(1000, 65000, 1000) + 0.3) / 65535, 32),
+        # Every value is near 8-bit level 0, but they use no other level.
+        (np.linspace(0, 1e-5, 50), 32),
+        # One level: any file could hold it.
+        (np.zeros(4), None),
+        (np.full(4, 128 / 255), None),
         (np.array([0.0, 2.0]), 32),
         (np.array([-1.0, 0.0]), 32),
         (np.array([0.0, NAN, 1.0]), 32),
@@ -310,3 +322,93 @@ def test_histogram_gives_each_8_bit_level_its_own_bin(bins):
 def test_histogram_bit_depth(levels, bit_depth):
     (data,) = _histogram(np.repeat(levels[:, None], 3, axis=1))["histogram_data"]
     assert data["image_info"]["bit_depth"] == bit_depth
+
+
+def test_histogram_bit_depth_looks_at_every_colour_channel():
+    levels = np.arange(256) / 255
+    (data,) = _histogram(np.stack([levels, levels, np.linspace(0.11, 0.9, 256)], axis=1))["histogram_data"]
+    assert data["image_info"]["bit_depth"] == 32
+
+
+def test_histogram_bit_depth_of_a_large_image_counts_its_lowest_and_highest_value():
+    pixels = np.zeros((300001, 3))
+    pixels[1] = 1.0  # not in the sample of 100000
+    (data,) = _histogram(pixels)["histogram_data"]
+    assert data["image_info"]["bit_depth"] == 8
+
+
+def test_histogram_percentiles():
+    values = np.arange(101) / 100
+    (data,) = _histogram(np.stack([values, values / 2, values / 4], axis=1))["histogram_data"]
+    expected = {"red": 1, "green": 0.5, "blue": 0.25, "luminance": 0.2126 + 0.7152 / 2 + 0.0722 / 4}
+    for name, scale in expected.items():
+        stats = data["stats"][name]
+        assert (stats["p5"], stats["median"], stats["p95"]) == pytest.approx((0.05 * scale, 0.5 * scale, 0.95 * scale), abs=1e-6)
+
+
+def test_histogram_luminance_of_every_mix_of_extreme_values():
+    values = (-FLOAT_MAX, -1.0, -1e-45, 0.0, 1e-45, 0.18, 1.0, FLOAT_MAX)
+    pixels = np.array([(r, g, b) for r in values for g in values for b in values], dtype=np.float32)
+    (data,) = _histogram(pixels)["histogram_data"]
+    # Rec.709 weights, summed in float64.
+    luminance = (pixels.astype(np.float64) @ (0.2126, 0.7152, 0.0722)).astype(np.float32)
+    assert sum(data["luminance"]) == len(pixels)
+    stats = data["stats"]["luminance"]
+    assert (stats["min"], stats["max"]) == (-FLOAT_MAX, FLOAT_MAX)
+    assert stats["median"] == pytest.approx(float(np.median(luminance.astype(np.float64))), abs=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_scopes_read_half_precision_images(dtype):
+    pixels = np.random.default_rng(40).random((64, 3))
+    image = torch.tensor(pixels, dtype=dtype).reshape(1, 1, 64, 3)
+    as_float = image.float()
+    for module, node, inputs in (
+        ("modules.histogram", "HistogramNode", {}),
+        ("modules.vectorscope", "VectorscopeNode", {"color_model": "CIE xy"}),
+    ):
+        cls = getattr(import_pack(module), node)
+        assert _ui(cls, image, **inputs) == _ui(cls, as_float, **inputs)
+
+
+def test_histogram_counts_pixels_of_a_grey_image_left_out(tmp_path):
+    _, texts = _draw_histogram(tmp_path, [(NAN,), (0.5,), (INF,), (0.25,)])
+    assert "NaN/Inf left out: 2 px" in texts
+
+
+def test_histogram_reads_two_channels_as_grey_and_alpha(tmp_path):
+    pixels = [(0.5, 1.0), (0.25, 0.0), (0.75, 1.0)]
+    (data,) = _histogram(pixels)["histogram_data"]
+    grey = np.histogram([0.5, 0.25, 0.75], bins=256, range=(0.0, 1.0))[0].tolist()
+    assert data["red"] == data["green"] == data["blue"] == data["luminance"] == grey
+    assert data["alpha"] == np.histogram([1.0, 0.0, 1.0], bins=256, range=(0.0, 1.0))[0].tolist()
+    assert data["stats"]["blue"]["mean"] == pytest.approx(0.5)
+    assert data["image_info"]["channels"] == 2
+
+
+@pytest.mark.parametrize("color_model", MODELS)
+def test_vectorscope_reads_two_channels_as_grey_and_alpha(draw, color_model):
+    dots, marks, _ = draw([(0.5, 1.0), (0.25, 0.0), (1.0, NAN)], color_model)
+    _assert_at(dots, [_xy_px(0.3127, 0.3290) if color_model == "CIE xy" else (200, 200)] * 3)
+    assert marks == []
+
+
+def test_vectorscope_tooltip_says_what_each_colour_model_expects():
+    schema = import_pack("modules.vectorscope").VectorscopeNode.define_schema()
+    (color_model,) = [item for item in schema.kwargs["inputs"] if item.args[0] == "color_model"]
+    tooltip = color_model.kwargs["tooltip"]
+    assert "YCbCr: Rec.709 Cb and Cr, like a video vectorscope. Expects display-encoded values" in tooltip
+    assert "CIE xy: chromaticity. Expects linear sRGB" in tooltip
+
+
+@pytest.mark.parametrize(
+    ("module", "node", "names"),
+    [
+        ("modules.histogram", "HistogramNode", ["image", "num_bins"]),
+        ("modules.vectorscope", "VectorscopeNode", ["image", "color_model", "sample_count"]),
+    ],
+)
+def test_scope_inputs_keep_their_names_and_order(module, node, names):
+    schema = getattr(import_pack(module), node).define_schema()
+    assert [item.args[0] for item in schema.kwargs["inputs"]] == names
+    assert schema.kwargs["outputs"] == []
