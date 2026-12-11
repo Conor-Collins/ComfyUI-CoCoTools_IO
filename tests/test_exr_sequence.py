@@ -168,13 +168,13 @@ def test_node_interface_only_gains_inputs_at_the_end():
 
 
 def test_saved_0_4_2_workflow_still_loads(tmp_path):
-    """A saved workflow stores widget values by position; the example workflow is from 0.4.2."""
+    """A saved workflow stores widget values by position; a 0.4.2 one has only the first five."""
     LoadExrSequence = import_pack("modules.load_exr_sequence").LoadExrSequence
-    workflow = json.loads((REPO_ROOT / "workflows" / "cocotools_Load_EXR_Sequences.json").read_text())
-    (node,) = (node for node in workflow["nodes"] if node["type"] == "LoadExrSequence")
+    # The node's widgets_values in workflows/cocotools_Load_EXR_Sequences.json as 0.4.2 saved it (T42 updated the file).
+    saved_by_0_4_2 = ["path/to/sequence_####.exr", 1, 100, 1, False]
     inputs = LoadExrSequence.INPUT_TYPES()
     widgets = [*inputs["required"], *inputs["optional"]]
-    values = dict(zip(widgets, node["widgets_values"]))
+    values = dict(zip(widgets, saved_by_0_4_2))
     assert values == {
         "sequence_path": "path/to/sequence_####.exr",
         "start_frame": 1,
