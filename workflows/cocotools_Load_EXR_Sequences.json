@@ -9,11 +9,11 @@
       "type": "Note",
       "pos": [
         0,
-        -300
+        -430
       ],
       "size": [
         400,
-        270
+        400
       ],
       "flags": {},
       "order": 0,
@@ -22,7 +22,7 @@
       "outputs": [],
       "properties": {},
       "widgets_values": [
-        "sequence_path: put #### (two or more #) where the frame number goes, e.g. render.####.exr. The number of # is the minimum number of digits: with ####, frame 7 is 0007 and frame 1001 is 1001.\n\nstart_frame to end_frame (both included), every frame_step frames, gives one batch image per frame.\n\nA missing or unreadable frame is not skipped: it stays in the batch, filled with missing_frame_fill (magenta, white or black; error stops instead). So is a layer that a frame does not have. The metadata's sequence_info lists what was filled.\n\nTo try it: img/sequence/multipart.####.exr from this node pack, frames 1 to 2."
+        "Set start_frame and end_frame to your sequence's frame range (both included); frame_step skips frames. Each selected frame is one batch image.\n\nsequence_path: put #### (two or more #) where the frame number goes, e.g. render.####.exr. The number of # is the minimum number of digits: with ####, frame 7 is 0007 and frame 1001 is 1001.\n\nA missing or unreadable frame is not skipped: it is filled at full size, so a range wider than the files on disk costs a lot of memory. A layer that a frame does not have is filled the same way. missing_frame_fill magenta gives magenta colour layers, alpha 1 and 0 in 1-2 channel data layers such as depth; white gives white, 1 and 1; black gives 0 everywhere; error stops instead. Cryptomattes and integer layers always get 0. The metadata's sequence_info lists what was filled.\n\nTo try it: sequence_path img/sequence/multipart.####.exr from this node pack, start_frame 1, end_frame 2 (or 3 to see a missing frame), layer_name depth_left."
       ],
       "widgets_values_named": {
         "text": "sequence_path: put #### (two or more #) where the frame number goes, e.g. render.####.exr. The number of # is the minimum number of digits: with ####, frame 7 is 0007 and frame 1001 is 1001.\n\nstart_frame to end_frame (both included), every frame_step frames, gives one batch image per frame.\n\nA missing or unreadable frame is not skipped: it stays in the batch, filled with missing_frame_fill (magenta, white or black; error stops instead). So is a layer that a frame does not have. The metadata's sequence_info lists what was filled.\n\nTo try it: img/sequence/multipart.####.exr from this node pack, frames 1 to 2."

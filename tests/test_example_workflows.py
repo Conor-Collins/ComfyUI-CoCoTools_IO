@@ -8,6 +8,8 @@ number, that each combo value is one of the current options, the type and
 range of the others, and Z Normalize's min below its max. The inputs, outputs
 and links are checked against the inputs and RETURN_TYPES/RETURN_NAMES too, so
 a renamed or reordered output fails here instead of in a user's ComfyUI.
+Two widgets of the same type that swap places (start_frame and end_frame, or
+from_colorspace and to_colorspace) cannot be told apart by position.
 """
 
 from __future__ import annotations
@@ -161,6 +163,21 @@ def workflow_problems(path: Path, pack: dict[str, type]) -> list[str]:
             problems.append(f"{where}: is not recorded on both of the nodes it joins")
         if link_type != output["type"] or slot["type"] not in ("*", output["type"]):
             problems.append(f"{where}: carries {link_type}, from a {output['type']} output into a {slot['type']} input")
+
+    # The other direction: every link id a node holds must be a link that joins that slot.
+    ends = {link[0]: (link[1], link[2], link[3], link[4]) for link in workflow["links"]}
+    for node in workflow["nodes"]:
+        where = f"node {node['id']} ({node['type']})"
+        for index, slot in enumerate(node.get("inputs", [])):
+            link_id = slot.get("link")
+            if link_id is not None and ends.get(link_id, (None, None))[2:] != (node["id"], index):
+                problems.append(f"{where}: input {slot['name']!r} holds link {link_id}, "
+                                "which is not a link into it")
+        for index, slot in enumerate(node.get("outputs", [])):
+            for link_id in slot.get("links") or []:
+                if ends.get(link_id, (None, None))[:2] != (node["id"], index):
+                    problems.append(f"{where}: output {slot['name']!r} holds link {link_id}, "
+                                    "which is not a link from it")
     return problems
 
 
@@ -187,6 +204,10 @@ def test_the_check_finds_an_outdated_workflow(tmp_path):
     by_type["PreviewAny"]["type"] = "WTFDebugNode"
     by_type["ZNormalizeNode"]["widgets_values"] = [0.04, 0]
     by_type["ZNormalizeNode"].pop("widgets_values_named", None)
+    # A link removed from links[] while an input still holds its id, and an output holding an id that is no link.
+    dropped = by_type["ColorspaceNode"]["inputs"][0]["link"]
+    workflow["links"] = [link for link in workflow["links"] if link[0] != dropped]
+    by_type["MaskToImage"]["outputs"][0]["links"].append(99999)
     path = tmp_path / "outdated.json"
     path.write_text(json.dumps(workflow))
 
@@ -200,3 +221,5 @@ def test_the_check_finds_an_outdated_workflow(tmp_path):
     assert reported("LoadExr)", "outputs"), problems
     assert reported("WTFDebugNode", "neither a core ComfyUI node"), problems
     assert reported("ZNormalizeNode", "is not below max_depth"), problems
+    assert reported("ColorspaceNode", f"input 'images' holds link {dropped},"), problems
+    assert reported("MaskToImage", "holds link 99999,"), problems
