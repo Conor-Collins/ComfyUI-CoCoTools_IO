@@ -9,11 +9,12 @@ from __future__ import annotations
 import colorsys
 import json
 import math
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
-from harness import import_pack, reference_convert
+from harness import import_pack, node_outputs, reference_convert
 from harness.scopes import draw_scope
 
 NAN, INF = math.nan, math.inf
@@ -32,6 +33,7 @@ BARS_75 = {
     "B": ((0.0, 0.0, 0.75), 848, 481),
 }
 BOX_COLOURS = {"#ffff44": "Y", "#44ffff": "C", "#44ff44": "G", "#ff44ff": "M", "#ff4444": "R", "#4444ff": "B"}
+REPO_IMG = Path(__file__).resolve().parents[1] / "img"
 PURE = [rgb for rgb in np.ndindex(2, 2, 2) if 0 < sum(rgb) < 3]
 
 
@@ -311,6 +313,9 @@ def test_histogram_gives_each_8_bit_level_its_own_bin(bins):
         ((np.arange(1000, 65000, 1000) + 0.3) / 65535, 32),
         # Every value is near 8-bit level 0, but they use no other level.
         (np.linspace(0, 1e-5, 50), 32),
+        # Different values that all round to 16-bit level 0, as in a 32-bit integer TIFF.
+        (np.arange(2, 252) / (2**31 - 1), 32),
+        (np.array([0.0, 1e-7]), 32),
         # One level: any file could hold it.
         (np.zeros(4), None),
         (np.full(4, 128 / 255), None),
@@ -322,6 +327,21 @@ def test_histogram_gives_each_8_bit_level_its_own_bin(bins):
 def test_histogram_bit_depth(levels, bit_depth):
     (data,) = _histogram(np.repeat(levels[:, None], 3, axis=1))["histogram_data"]
     assert data["image_info"]["bit_depth"] == bit_depth
+
+
+def test_histogram_bit_depth_of_a_32_bit_integer_tiff():
+    """img/tiff/pencils_32bit_gray.tiff holds codes 2 to 251 of 2**31 - 1: all below 1.2e-7."""
+    loader = import_pack("modules.image_loader").ImageLoader()
+    image = node_outputs(loader.load_regular_image(str(REPO_IMG / "tiff" / "pencils_32bit_gray.tiff")))[0]
+    assert float(image.max()) < 1.2e-7 and len(torch.unique(image)) > 1
+    data = _ui(import_pack("modules.histogram").HistogramNode, image)["histogram_data"][0]
+    assert data["image_info"]["bit_depth"] == 32
+
+
+@pytest.mark.parametrize("value", [0.0, 1.0])
+def test_histogram_bit_depth_of_a_flat_large_image_is_unknown(value):
+    (data,) = _histogram(np.full((300001, 3), value))["histogram_data"]
+    assert data["image_info"]["bit_depth"] is None
 
 
 def test_histogram_bit_depth_looks_at_every_colour_channel():

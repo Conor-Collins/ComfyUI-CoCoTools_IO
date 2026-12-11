@@ -139,16 +139,17 @@ def _rgb_and_alpha(frame):
 def _estimate_bit_depth(rgb):
     """The bit depth of an image file the colour values from 0 to 1 could have come from.
 
-    8 or 16 when every value is on a level of that many bits and they use more than one
-    level; None when they are all on one and the same 16-bit level, which every depth can
-    hold; 32 (float) otherwise. Large images are judged on a sample, and their lowest and
-    highest values.
+    None when every value is the same one 16-bit level, which every depth can hold; 8 or 16
+    when every value is on a level of that many bits and they use more than one level; 32
+    (float) otherwise, including values that differ but all round to one level. Large images
+    are judged on a sample, and their lowest and highest values.
     """
     flat = rgb.ravel()
+    lowest, highest = flat.min(), flat.max()
     max_samples = 100000
     if len(flat) > max_samples:
         indices = np.linspace(0, len(flat) - 1, max_samples, dtype=int)
-        flat = np.concatenate([flat[indices], [flat.min(), flat.max()]])
+        flat = np.concatenate([flat[indices], [lowest, highest]])
     # Scaled in float32, a value near 1 would be up to 0.002 off its 16-bit level.
     flat = flat.astype(np.float64)
 
@@ -160,7 +161,7 @@ def _estimate_bit_depth(rgb):
             if levels.min() < levels.max():
                 return bits
             on_one_level = bits == 16
-    return None if on_one_level else 32
+    return None if on_one_level and lowest == highest else 32
 
 
 def _compute_channel_stats(channel_data, total_pixels):

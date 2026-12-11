@@ -122,7 +122,7 @@ class LoadExrLayerByName:
                 "layer_name": ("STRING", {
                     "default": "none",
                     "multiline": False,
-                    "description": "Name of the layer to extract from the EXR, '<layer>_alpha' for its alpha, or '<layer>.<channel>' for one channel (needs metadata). You can find layer names in the metadata output of the Load EXR node."
+                    "description": "Name of the layer to extract from the EXR, '<layer>_alpha' for its alpha, or '<layer>.<channel>' for one channel (needs metadata). Load EXR's 'layer names' output lists the layers."
                 })
             },
             "optional": {

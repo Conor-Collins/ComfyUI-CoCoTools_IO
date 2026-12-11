@@ -65,6 +65,13 @@ git checkout beta
 - **Format-aware saving** — per-format widgets for bit depth (8/16/32), EXR compression (zip, zips, dwaa, etc.), and JPEG/WebP quality
 - **Path tokens** — dynamic tokens in saver output paths for dates, filenames, and layer names
 
+## Example Workflows
+
+To open one, drag its JSON file from `workflows/` onto the ComfyUI canvas. Its Notes say how to try it with this pack's own test media.
+
+- **`coco_load_EXR_layers.json`** — Load EXR, then Load EXR Layer by Name to pull out a colour layer, a depth layer and a single-channel mask, with colourspace conversion and depth normalization for viewing.
+- **`cocotools_Load_EXR_Sequences.json`** — Load EXR Sequence with a `####` frame pattern, reading the beauty and a depth layer across frames, with missing-frame fill.
+
 ## Path Tokens (Image Saver)
 
 The Image Saver supports token-based path templating in both the **file_path** (directory) and **filename** fields. Tokens are resolved at save time.
