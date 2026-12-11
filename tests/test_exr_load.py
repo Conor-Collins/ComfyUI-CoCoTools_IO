@@ -36,6 +36,7 @@ from harness import (
     pattern_values,
     read_exr,
     read_exr_header,
+    rewrite_keeping_size_and_mtime,
     special_values,
     uint32_only_exr,
     write_exr,
@@ -285,6 +286,81 @@ def test_is_changed_keys_on_window(tmp_path):
     assert display == LoadExr.IS_CHANGED(image_path=path, normalize=False)  # a 0.4.2 workflow has no window
     assert display != LoadExr.IS_CHANGED(image_path=path, normalize=False, window="data+display")
     assert display != LoadExr.IS_CHANGED(image_path=path, normalize=True, window="display")
+
+
+@pytest.mark.parametrize("in_place", [True, False], ids=["rewritten in place", "replaced"])
+def test_is_changed_notices_a_rewrite_that_keeps_size_and_mtime(tmp_path, in_place):
+    """T41: the key held only the modification time and the size, so a file rewritten within one
+    modification-time tick, or given its old one back, kept its old outputs. The inode and the status-change
+    time now count too."""
+    LoadExr = import_pack("modules.load_exr").LoadExr
+    path, other = (
+        write_exr(tmp_path / name, ExrPart(pattern_values(4) + offset, RGBA, "float", "none"))
+        for offset, name in ((0, "shot.exr"), (1, "other.exr"))
+    )
+    key = LoadExr.IS_CHANGED(image_path=str(path))
+    assert key == LoadExr.IS_CHANGED(image_path=str(path))
+    before, after = rewrite_keeping_size_and_mtime(path, other.read_bytes(), in_place)
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    assert (after.st_ino == before.st_ino) is in_place
+    assert LoadExr.IS_CHANGED(image_path=str(path)) != key
+    assert_bit_exact(_load(path).image[0], (pattern_values(4) + 1)[..., :3], "the new pixels")
+
+
+CRYPTO_ID = {
+    "cryptomatte/abc/name": "Id",
+    "cryptomatte/abc/hash": "MurmurHash3_32",
+    "cryptomatte/abc/conversion": "uint32_to_float32",
+}
+
+
+def _id_exr(path, **fields):
+    """A one-level cryptomatte ``Id`` with ``cryptomatte/abc/<field>`` attributes added from ``fields``."""
+    attributes = {**CRYPTO_ID, **{f"cryptomatte/abc/{field}": value for field, value in fields.items()}}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return write_exr(path, ExrPart(pattern_values(4), [f"Id00.{c}" for c in RGBA], "float", attributes=attributes))
+
+
+def test_is_changed_follows_the_manifest_sidecar(tmp_path):
+    """T41: the key ignored the manif_file sidecar, so a new, changed or deleted manifest kept the old metadata."""
+    LoadExr = import_pack("modules.load_exr").LoadExr
+    path, sidecar = _id_exr(tmp_path / "id.exr", manif_file="ids.json"), tmp_path / "ids.json"
+
+    def state():
+        manifest = _load(path).metadata["cryptomatte"]["Id"]["manifest"]
+        return LoadExr.IS_CHANGED(image_path=str(path)), manifest
+
+    missing = state()
+    assert missing[1] is None
+    sidecar.write_text('{"cube": "3f800000"}')
+    created = state()
+    rewrite_keeping_size_and_mtime(sidecar, b'{"cone": "3f800000"}')
+    rewritten = state()
+    sidecar.unlink()
+    assert [manifest for _, manifest in (created, rewritten)] == [{"cube": "3f800000"}, {"cone": "3f800000"}]
+    assert len({missing[0], created[0], rewritten[0]}) == 3
+    assert state() == missing
+
+
+def test_is_changed_ignores_files_the_load_does_not_read(tmp_path):
+    """Only a sidecar the load follows counts: not a refused manif_file, nor a JSON file nobody names."""
+    LoadExr = import_pack("modules.load_exr").LoadExr
+    refused = _id_exr(tmp_path / "shots" / "refused.exr", manif_file="../ids.json")
+    plain = _id_exr(tmp_path / "shots" / "plain.exr", manifest='{"cube": "3f800000"}')
+    keys = [LoadExr.IS_CHANGED(image_path=str(path)) for path in (refused, plain)]
+    (tmp_path / "ids.json").write_text('{"cube": "3f800000"}')
+    (tmp_path / "shots" / "ids.json").write_text('{"cube": "3f800000"}')
+    assert [LoadExr.IS_CHANGED(image_path=str(path)) for path in (refused, plain)] == keys
+    assert "leads outside the EXR's directory" in _load(refused).metadata["cryptomatte"]["Id"]["manifest_error"]
+
+
+def test_is_changed_always_runs_a_file_it_cannot_read(tmp_path):
+    LoadExr = import_pack("modules.load_exr").LoadExr
+    path = tmp_path / "cut.exr"
+    path.write_bytes(dw_offset_exr(tmp_path).read_bytes()[:100])
+    for image_path in (path, tmp_path / "nope.exr", tmp_path):
+        key = LoadExr.IS_CHANGED(image_path=str(image_path))
+        assert key != key  # NaN
 
 
 def test_layer_data_is_ignored(tmp_path):
@@ -594,6 +670,28 @@ def test_cryptomatte_spanning_parts_with_a_gap_and_a_sidecar_manifest(tmp_path):
     assert_bit_exact(loaded.cryptomatte["Id_layer_group"][0], np.stack(expected, -1), "group")
     assert_bit_exact(loaded.cryptomatte["Id00"][0], np.stack(expected[:4], -1), "Id00")
     assert list(loaded.layers) == ["beauty"]
+
+
+@pytest.mark.parametrize(
+    ("ids", "coverage"), [("half", "half"), ("half", "float"), ("float", "half"), ("float", "float")]
+)
+def test_half_float_rank_ids_are_warned_about_and_loaded_as_stored(tmp_path, caplog, ids, coverage):
+    """T41: the specification requires rank ID channels in 32-bit float; a half-float ID has already lost bits, so
+    its mattes can be wrong. The loader says so, naming the file and the type, and changes nothing."""
+    channels = [f"Id{level:02d}.{c}" for level in range(2) for c in RGBA]
+    types = [ids, coverage] * 4
+    path = write_exr(tmp_path / "ids.exr", ExrPart(pattern_values(8), channels, types, attributes=CRYPTO_ID))
+    with caplog.at_level(logging.WARNING):
+        loaded = _load(path)
+    reference = _reference(path)
+    assert_bit_exact(loaded.cryptomatte["Id_layer_group"][0], np.stack([reference[0, c] for c in channels], -1), "Id")
+    warned = [message for message in _warnings(caplog) if "half float" in message]
+    if ids == "half":
+        (message,) = warned
+        assert str(path) in message and "'Id'" in message and "32-bit float" in message
+        assert "(Id00.R, Id00.B, Id01.R, Id01.B)" in message
+    else:
+        assert not warned
 
 
 def test_cryptomatte_types_that_need_the_same_key_raise(tmp_path):

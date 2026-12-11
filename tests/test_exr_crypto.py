@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 
 import numpy as np
 import pytest
@@ -475,6 +476,70 @@ def test_every_entry_key_leads_back_to_its_type(types):
     owners = {key: name for name, cryptomatte in found.items() for key in cryptomatte.entries()}
     assert owners == {key: name for name, entry in types.items() for key in exr_crypto.entry_keys(name, *entry)}
     assert {key: exr_crypto.type_of_entry(key, owners) for key in owners} == owners
+
+
+def _attributes(*types) -> dict:
+    """The attributes of several types: (key, name, manif_file or None)."""
+    attributes = {}
+    for key, name, manif_file in types:
+        fields = {} if manif_file is None else {"manif_file": manif_file}
+        attributes.update(metadata(name, key, **fields))
+        if name is None:
+            del attributes[f"cryptomatte/{key}/name"]
+    return attributes
+
+
+@pytest.mark.parametrize(
+    ("attributes", "followed"),
+    [
+        ({}, []),
+        (metadata(manifest=INLINE), []),
+        (metadata(manif_file="m.json"), ["m.json"]),
+        (metadata(manif_file="gone.json", manifest=INLINE), ["gone.json"]),
+        (metadata(manif_file="manifests"), ["manifests"]),  # followed, and found not to be a file
+        (metadata(manif_file="sub/m.json"), ["sub/m.json"]),
+        (metadata(manif_file=""), []),
+        (metadata(manif_file="../m.json", manifest=INLINE), []),
+        (metadata(manif_file="sub\\m.json"), []),
+        ({f"exr/{k}": v for k, v in metadata(manif_file="m.json").items()}, ["m.json"]),  # Nuke's prefix
+        (_attributes(("b", "B", "b.json"), ("a", "A", "sub/a.json")), ["sub/a.json", "b.json"]),
+        (_attributes(("a", None, "a.json"), ("b", "B", "b.json")), ["b.json"]),
+        (_attributes(("a", "A", "a.json"), ("b", "A", "b.json")), ["a.json"]),
+    ],
+    ids=[
+        "no metadata",
+        "inline",
+        "sidecar",
+        "missing sidecar",
+        "directory",
+        "subdirectory",
+        "empty",
+        "outside",
+        "back-slash",
+        "exr prefix",
+        "two types",
+        "no name",
+        "repeated name",
+    ],
+)
+def test_manifest_files_are_the_sidecars_the_detection_follows(tmp_path, monkeypatch, attributes, followed):
+    """``manifest_files`` (LoadExr's cache key, T41) lists, from the header alone, every sidecar that
+    ``find_cryptomattes`` follows: what it checks with os.path.isfile, in the same order, existing or not."""
+    (tmp_path / "shot" / "sub").mkdir(parents=True)
+    (tmp_path / "shot" / "manifests").mkdir()
+    for name in ("m.json", "sub/m.json", "sub/a.json", "b.json", "a.json"):
+        (tmp_path / "shot" / name).write_text(INLINE, encoding="utf-8")
+    (tmp_path / "m.json").write_text(INLINE, encoding="utf-8")
+    exr_path = tmp_path / "shot" / "s.exr"
+    parts = [PartHeader(None, tuple(crypto_channels()), attributes)]
+    checked = []
+    isfile = os.path.isfile
+    monkeypatch.setattr(os.path, "isfile", lambda path: checked.append(path) or isfile(path))
+    find_cryptomattes(parts, exr_path)
+    monkeypatch.undo()
+    expected = [str(tmp_path / "shot" / name) for name in followed]
+    assert checked == expected
+    assert exr_crypto.manifest_files(parts, exr_path) == expected
 
 
 def test_manif_file_needs_the_exr_path():

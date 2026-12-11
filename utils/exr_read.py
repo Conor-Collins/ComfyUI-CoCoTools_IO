@@ -82,7 +82,10 @@ class Channel:
 
 @dataclass(frozen=True)
 class Part:
-    """The header of one part (OpenImageIO subimage), with channels in OpenImageIO's order."""
+    """The header of one part (OpenImageIO subimage), with channels in OpenImageIO's order.
+
+    ``tile_height`` is the height of a tile, or 0 for a part stored as scan lines.
+    """
 
     index: int
     name: str | None
@@ -91,6 +94,7 @@ class Part:
     display_window: Window
     channels: tuple[Channel, ...]
     attributes: Mapping[str, Any] = field(default_factory=dict, compare=False, repr=False)
+    tile_height: int = 0
 
     @property
     def channel_names(self) -> tuple[str, ...]:
@@ -133,6 +137,7 @@ def _part(path, index: int, spec) -> Part:
         display_window=Window(spec.full_x, spec.full_y, spec.full_width, spec.full_height),
         channels=channels,
         attributes=attributes,
+        tile_height=spec.tile_height if spec.tile_width else 0,
     )
 
 
@@ -191,53 +196,97 @@ def place(plane: np.ndarray, data_window: Window, window: Window) -> np.ndarray:
     if plane.shape[:2] != (data_window.height, data_window.width):
         raise ValueError(f"plane of shape {plane.shape} does not cover data window {data_window}")
     out = np.zeros((window.height, window.width, *plane.shape[2:]), plane.dtype)
-    left, right = max(data_window.x, window.x), min(data_window.x_end, window.x_end)
-    top, bottom = max(data_window.y, window.y), min(data_window.y_end, window.y_end)
-    if left < right and top < bottom:
-        out[top - window.y : bottom - window.y, left - window.x : right - window.x] = plane[
-            top - data_window.y : bottom - data_window.y, left - data_window.x : right - data_window.x
-        ]
+    _paste(plane, data_window, out, window)
     return out
 
 
-# Most channels one read_image call reads. Each call decodes the part's pixels
-# again, so fewer calls are faster; but the call's buffer is alive while its
-# channels are copied out, so the peak is the output plus one such buffer.
-CHANNELS_PER_READ = 4
+def _paste(plane: np.ndarray, plane_window: Window, out: np.ndarray, window: Window) -> None:
+    """Copy the pixels of ``plane`` (covering ``plane_window``) that lie in ``window`` into ``out`` (covering it)."""
+    left, right = max(plane_window.x, window.x), min(plane_window.x_end, window.x_end)
+    top, bottom = max(plane_window.y, window.y), min(plane_window.y_end, window.y_end)
+    if left < right and top < bottom:
+        out[top - window.y : bottom - window.y, left - window.x : right - window.x] = plane[
+            top - plane_window.y : bottom - plane_window.y, left - plane_window.x : right - plane_window.x
+        ]
+
+
+# A read decodes every chunk it touches with all of the part's channels, however
+# few it asks for: on img/exr/multichannel.exr (56 channels) one channel takes as
+# long as all 56. So each read takes every channel (of one kind, see
+# _channel_runs), and a large part is read in bands of rows, so that its buffer
+# stays small: the peak is the output plus one band, of about READ_BYTES, or of
+# one row of chunks where that is larger.
+READ_BYTES = 64 * 2**20
+
+# A band of a scan-line part is a multiple of this many rows: 256 is a multiple
+# of every OpenEXR compression's scan lines per chunk (1, 16, 32 or 256), so no
+# chunk is split between two reads. A tiled part's bands are whole rows of tiles.
+SCANLINE_BAND_ROWS = 256
 
 
 def _channel_runs(channels: Sequence[Channel]) -> Iterable[tuple[int, int, bool]]:
-    """(begin, end, is_uint) for each read: neighbouring channels of one kind, at most CHANNELS_PER_READ."""
+    """(begin, end, is_uint) for each read: the longest runs of neighbouring channels of one kind.
+
+    uint channels are read as uint32 and the others as float32, which keeps
+    both exact; a part that mixes them is read once per run.
+    """
     begin = 0
     while begin < len(channels):
         is_uint = channels[begin].type == "uint"
         end = begin + 1
-        while end < len(channels) and end - begin < CHANNELS_PER_READ and (channels[end].type == "uint") == is_uint:
+        while end < len(channels) and (channels[end].type == "uint") == is_uint:
             end += 1
         yield begin, end, is_uint
         begin = end
 
 
+def _bands(part: Part, channels: int) -> Iterable[Window]:
+    """The bands of rows a part is read in, top to bottom: whole chunks, about READ_BYTES of ``channels`` each."""
+    data = part.data_window
+    step = part.tile_height or SCANLINE_BAND_ROWS
+    rows = max(READ_BYTES // (data.width * channels * 4) // step, 1) * step  # 4 bytes: float32 or uint32
+    for top in range(data.y, data.y_end, rows):
+        yield Window(data.x, top, data.width, min(rows, data.y_end - top))
+
+
+def _read_band(inp, path, part: Part, band: Window, begin: int, end: int, is_uint: bool) -> np.ndarray:
+    """Channels ``begin`` to ``end`` of one band, [rows, width, channels], as uint32 or float32."""
+    oiio_type, dtype = (oiio.UINT32, np.uint32) if is_uint else (oiio.FLOAT, np.float32)
+
+    def read(stop: int):
+        if part.tile_height:
+            return inp.read_tiles(part.index, 0, band.x, band.x_end, band.y, band.y_end, 0, 1, begin, stop, oiio_type)
+        return inp.read_scanlines(part.index, 0, band.y, band.y_end, 0, begin, stop, oiio_type)
+
+    pixels = read(end)
+    if pixels is None:
+        error = inp.geterror()
+        if part.tile_height and end - begin > 1:
+            # For a read of many channels OpenImageIO 3.2 says only "Some tiles were missing or
+            # corrupted"; a read of one channel gives OpenEXR's own account of the damage.
+            read(begin + 1)
+            error = inp.geterror() or error
+        raise OSError(f"cannot read part {part.index} of EXR file {path}: {error}")
+    if pixels.dtype != dtype:
+        raise OSError(f"OpenImageIO returned {pixels.dtype} instead of {np.dtype(dtype)} for {path}")
+    return pixels.reshape(band.height, band.width, end - begin)
+
+
 def _read_native(inp, path, part: Part, window: Window | None) -> dict[str, np.ndarray]:
-    """The part's channels, float32 for half and float, int64 for uint, placed into ``window`` if given."""
-    height, width = part.data_window.height, part.data_window.width
-    planes = {}
-    for begin, end, is_uint in _channel_runs(part.channels):
-        oiio_type, dtype = (oiio.UINT32, np.uint32) if is_uint else (oiio.FLOAT, np.float32)
-        pixels = inp.read_image(part.index, 0, begin, end, oiio_type)
-        if pixels is None:
-            raise OSError(f"cannot read part {part.index} of EXR file {path}: {inp.geterror()}")
-        if pixels.dtype != dtype:
-            raise OSError(f"OpenImageIO returned {pixels.dtype} instead of {np.dtype(dtype)} for {path}")
-        pixels = pixels.reshape(height, width, end - begin)
-        for offset, channel in enumerate(part.channels[begin:end]):
-            if window is None or window == part.data_window:
-                planes[channel.name] = np.array(pixels[..., offset], dtype=channel.dtype)  # a contiguous copy
-            else:
-                plane = pixels[..., offset].astype(channel.dtype, copy=False)
-                planes[channel.name] = place(plane, part.data_window, window)
-                del plane
-        del pixels  # free this read's buffer before the next one
+    """The part's channels, float32 for half and float, int64 for uint, placed into ``window`` if given.
+
+    Every stored chunk is decoded once for each run of ``_channel_runs``
+    (once in all, unless the part mixes uint with half or float).
+    """
+    frame = part.data_window if window is None else window
+    planes = {channel.name: np.zeros((frame.height, frame.width), channel.dtype) for channel in part.channels}
+    runs = list(_channel_runs(part.channels))
+    for band in _bands(part, max((end - begin for begin, end, _ in runs), default=1)):
+        for begin, end, is_uint in runs:
+            pixels = _read_band(inp, path, part, band, begin, end, is_uint)
+            for offset, channel in enumerate(part.channels[begin:end]):
+                _paste(pixels[..., offset], band, planes[channel.name], frame)
+            del pixels  # free this read's buffer before the next one
     return planes
 
 

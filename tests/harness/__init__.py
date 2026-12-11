@@ -46,6 +46,7 @@ from .exr_fixtures import (
     seq_sameres_exrs,
     uint32_only_exr,
 )
+from .files import rewrite_keeping_size_and_mtime
 from .refs import import_reference, reference_unavailable
 
 __all__ = [
@@ -92,6 +93,7 @@ __all__ = [
     "read_exr_header",
     "reference_convert",
     "reference_unavailable",
+    "rewrite_keeping_size_and_mtime",
     "rgba_exr",
     "seq_exrs",
     "seq_sameres_exrs",

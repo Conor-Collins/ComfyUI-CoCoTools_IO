@@ -11,6 +11,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import shutil
 import weakref
 from pathlib import Path
@@ -29,6 +30,7 @@ from harness import (
     node_outputs,
     pattern_values,
     read_exr,
+    rewrite_keeping_size_and_mtime,
     seq_exrs,
     seq_sameres_exrs,
     write_exr,
@@ -211,6 +213,18 @@ def test_is_changed(tmp_path):
     assert len({unchanged, *changed}) == 1 + len(changed)
     for nothing_to_stat in (key(start_frame=50, end_frame=60), key(sequence_path="shot.exr"), key(end_frame=None)):
         assert nothing_to_stat != nothing_to_stat  # NaN: always run
+
+
+@pytest.mark.parametrize("in_place", [True, False], ids=["rewritten in place", "replaced"])
+def test_is_changed_notices_a_frame_rewritten_with_its_size_and_mtime(tmp_path, in_place):
+    """T41: the key held each frame's st_mtime_ns and size only, which a rewrite within one modification-time tick
+    (or one that sets the time back) keeps. The inode and the status-change time now count too."""
+    LoadExrSequence = import_pack("modules.load_exr_sequence").LoadExrSequence
+    sequence = seq_sameres_exrs(tmp_path)
+    key = LoadExrSequence.IS_CHANGED(sequence.pattern, 1, 5, 1)
+    before, after = rewrite_keeping_size_and_mtime(sequence.frames[3], sequence.frames[3].read_bytes(), in_place)
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    assert LoadExrSequence.IS_CHANGED(sequence.pattern, 1, 5, 1) != key
 
 
 def test_invalid_inputs_raise_and_are_not_failed_frames(tmp_path):
@@ -456,9 +470,21 @@ def test_error_names_the_frame_and_the_layer(tmp_path):
 
 
 def test_a_sequence_without_any_frame_raises(tmp_path):
+    """FileNotFoundError, as LoadExr raises for a missing file; the message names the pattern and the frames
+    (T41: it named only the first file)."""
     sequence = seq_sameres_exrs(tmp_path)
-    with pytest.raises(FileNotFoundError, match=r"shot\.0010\.exr"):
-        _load(sequence.pattern, 10, 12)
+    with pytest.raises(FileNotFoundError):
+        import_pack("modules.load_exr").LoadExr().load_image(str(_path(sequence.pattern, 10)), False)
+    folder, pattern = str(Path(sequence.pattern).parent), re.escape(sequence.pattern)
+    for (start, end, step), looked_for in {
+        (10, 12, 1): "shot.0010.exr to shot.0012.exr",
+        (10, 15, 2): "shot.0010.exr to shot.0014.exr",
+        (10, 10, 1): "shot.0010.exr",
+    }.items():
+        message = f"No frame of {pattern} exists from frame {start} to {end} \\(step {step}\\); "
+        message += f"looked for {re.escape(os.path.join(folder, looked_for))}$"
+        with pytest.raises(FileNotFoundError, match=message):
+            _load(sequence.pattern, start, end, step)
     shutil.copy(deep_exr(tmp_path), sequence.frames[3])  # the header does not read
     _cut(sequence.frames[4])  # it does, but the pixels do not
     with pytest.raises(ValueError, match=r"shot\.0003\.exr.*deep data"):
@@ -647,6 +673,31 @@ def test_levels_that_a_frame_lacks_are_0_and_move_no_other_level(tmp_path):
     found = loaded.metadata["cryptomatte"]["Id"]
     assert (found["levels"], found["manifest"]) == ([0, 1, 2], {"o100": "3f800000"})
     assert found["rank_channels"] == [f"Id{level:02d}.{c}" for level in range(3) for c in RGBA]
+
+
+def test_a_later_level_that_comes_first(tmp_path):
+    """T41: frame 1 has only level 01, frame 2 has 00 and 01. Each level keeps its number: 00 is 0 in frame 1, the
+    layer group holds 00 then 01 in both frames, and the metadata lists level 00's channels first."""
+    pattern = _write(tmp_path, {1: _crypto("Id01", offset=100), 2: _crypto("Id00", "Id01", offset=200)})
+    loaded = _load(pattern, 1, 2)
+    assert list(loaded.cryptomatte) == ["Id00", "Id01", "Id_layer_group"]
+    group = loaded.cryptomatte["Id_layer_group"]
+    assert group.shape == (2, 48, 64, 8)
+    for index, present in enumerate((["Id01"], ["Id00", "Id01"])):
+        pixels, names = read_exr(_path(pattern, index + 1))
+        for number in range(2):
+            key = f"Id{number:02d}"
+            expected = np.zeros((48, 64, 4), np.float32)
+            if key in present:
+                expected = pixels[..., [names.index(f"{key}.{c}") for c in RGBA]]
+            assert_bit_exact(loaded.cryptomatte[key][index], expected, f"{key}[{index}]")
+            assert_bit_exact(group[index, ..., 4 * number : 4 * number + 4], expected, f"group {key}[{index}]")
+    assert loaded.info["layers_missing"] == {"crypto:Id00": [0]}
+    found = loaded.metadata["cryptomatte"]["Id"]
+    assert (found["levels"], found["manifest"]) == ([0, 1], {"o100": "3f800000"})
+    assert found["rank_channels"] == [f"Id{level:02d}.{c}" for level in range(2) for c in RGBA]
+    with pytest.raises(ValueError, match=r"Frame .*shot\.0001\.exr has no 'crypto:Id00'"):
+        _load(pattern, 1, 2, missing_frame_fill="error")
 
 
 def test_a_cryptomatte_that_starts_in_a_later_frame(tmp_path):

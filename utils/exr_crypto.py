@@ -164,20 +164,17 @@ def find_cryptomattes(parts: Iterable[PartHeader | Sequence[Any]], exr_path=None
     its directory. Never raises for what the file holds: a missing or bad
     manifest is recorded in ``manifest_error`` and logged.
     """
-    parts = [PartHeader(name, tuple(channels), attributes) for name, channels, attributes in parts]
+    parts = _part_headers(parts)
     claimed: set[ChannelRef] = set()
     found: dict[str, Cryptomatte] = {}
-    if any(attribute.startswith(METADATA_PREFIXES) for part in parts for attribute in part.attributes):
+    if _has_metadata(parts):
         metadata = _metadata(parts)
         names = frozenset(fields["name"] for fields in metadata.values() if isinstance(fields.get("name"), str))
-        for key, fields in metadata.items():
-            name = fields.get("name")
-            if not isinstance(name, str) or not name:
-                log.warning("cryptomatte/%s has no name attribute; it is ignored", key)
-            elif name in found:
-                log.warning("cryptomatte/%s repeats type name %r; ignored", key, name)
+        for key, fields, ignored in _types(metadata):
+            if ignored:
+                log.warning("cryptomatte/%s %s", key, ignored)
             else:
-                found[name] = _from_metadata(parts, key, fields, claimed, exr_path, names)
+                found[fields["name"]] = _from_metadata(parts, key, fields, claimed, exr_path, names)
     else:
         names = frozenset(_names_by_heuristic(parts))
         for name in sorted(names):
@@ -187,6 +184,21 @@ def find_cryptomattes(parts: Iterable[PartHeader | Sequence[Any]], exr_path=None
         if found:
             log.warning("no cryptomatte/* metadata; detected by channel name only: %s", ", ".join(sorted(found)))
     return dict(sorted(found.items()))
+
+
+def manifest_files(parts: Iterable[PartHeader | Sequence[Any]], exr_path) -> list[str]:
+    """The ``manif_file`` sidecars ``find_cryptomattes`` reads, as resolved paths, whether or not they exist.
+
+    Only the header is looked at, and nothing is read or logged: the loader's
+    cache key (``LoadExr.IS_CHANGED``) uses it to notice a sidecar that changed,
+    appeared or went away. A ``manif_file`` that is refused is not followed,
+    so it is not listed.
+    """
+    parts = _part_headers(parts)
+    if not _has_metadata(parts):
+        return []
+    sidecars = (_sidecar(fields, exr_path)[0] for _, fields, ignored in _types(_metadata(parts)) if not ignored)
+    return [path for path in sidecars if path is not None]
 
 
 def claimed_channels(cryptomattes: Mapping[str, Cryptomatte]) -> frozenset[ChannelRef]:
@@ -230,6 +242,32 @@ def looks_like_cryptomatte(name: str) -> bool:
         or any(piece.startswith("crypto") for piece in lower.split("."))
         or any(word in lower for word in ("cryptoasset", "cryptomaterial", "cryptoobject", "cryptoprimvar"))
     )
+
+
+def _part_headers(parts: Iterable[PartHeader | Sequence[Any]]) -> list[PartHeader]:
+    return [PartHeader(name, tuple(channels), attributes) for name, channels, attributes in parts]
+
+
+def _has_metadata(parts: Sequence[PartHeader]) -> bool:
+    """Whether any part has a ``cryptomatte/*`` attribute; without one, only the name fallback finds types."""
+    return any(attribute.startswith(METADATA_PREFIXES) for part in parts for attribute in part.attributes)
+
+
+def _types(metadata: Mapping[str, Mapping[str, Any]]) -> Iterable[tuple[str, Mapping[str, Any], str | None]]:
+    """(key, fields, why it is ignored or None) for each ``cryptomatte/<key>``, in key order.
+
+    A key without a name, or repeating the type name of an earlier key, is ignored.
+    """
+    seen: set[str] = set()
+    for key, fields in metadata.items():
+        name = fields.get("name")
+        if not isinstance(name, str) or not name:
+            yield key, fields, "has no name attribute; it is ignored"
+        elif name in seen:
+            yield key, fields, f"repeats type name {name!r}; ignored"
+        else:
+            seen.add(name)
+            yield key, fields, None
 
 
 def _split(channel: str) -> tuple[str, int] | None:
@@ -343,22 +381,19 @@ def _manifest(fields: Mapping[str, Any], exr_path) -> tuple[dict[str, str] | Non
     sidecar that is followed but missing or bad gives no manifest, with no
     fallback, as in the reference decoder.
     """
-    refusal = None
-    manif_file = fields.get("manif_file")
-    if manif_file is not None and manif_file != "":
-        path, refusal = _sidecar_path(manif_file, exr_path)
-        if refusal is None:
-            if not os.path.isfile(path):  # also keeps open() off a FIFO, which would block
-                return None, f"the manifest file {path} is missing or not a regular file"
-            try:
-                with open(path, encoding="utf-8-sig") as handle:
-                    text = handle.read()
-            except OSError as exc:
-                return None, f"cannot read the manifest file {path}: {exc.strerror or exc}"
-            except UnicodeDecodeError as exc:
-                return None, f"the manifest file {path} is not UTF-8: {exc}"
-            manifest, error = _parse_manifest(text)
-            return manifest, (f"the manifest file {path} {error}" if error else None)
+    path, refusal = _sidecar(fields, exr_path)
+    if path is not None:
+        if not os.path.isfile(path):  # also keeps open() off a FIFO, which would block
+            return None, f"the manifest file {path} is missing or not a regular file"
+        try:
+            with open(path, encoding="utf-8-sig") as handle:
+                text = handle.read()
+        except OSError as exc:
+            return None, f"cannot read the manifest file {path}: {exc.strerror or exc}"
+        except UnicodeDecodeError as exc:
+            return None, f"the manifest file {path} is not UTF-8: {exc}"
+        manifest, error = _parse_manifest(text)
+        return manifest, (f"the manifest file {path} {error}" if error else None)
     if "manifest" not in fields:
         return None, refusal
     text = fields["manifest"]
@@ -369,6 +404,14 @@ def _manifest(fields: Mapping[str, Any], exr_path) -> tuple[dict[str, str] | Non
         manifest, error = _parse_manifest(text)
         error = f"the manifest attribute {error}" if error else None
     return manifest, "; ".join(message for message in (refusal, error) if message) or None
+
+
+def _sidecar(fields: Mapping[str, Any], exr_path) -> tuple[str | None, str | None]:
+    """(path, refusal) of the ``manif_file`` sidecar to read: both None when ``manif_file`` is absent or empty."""
+    manif_file = fields.get("manif_file")
+    if manif_file is None or manif_file == "":
+        return None, None
+    return _sidecar_path(manif_file, exr_path)
 
 
 def _sidecar_path(manif_file: Any, exr_path) -> tuple[str | None, str | None]:

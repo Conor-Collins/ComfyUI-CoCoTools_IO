@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 # Import EXR utilities
 try:
-    from ..utils.exr_utils import ExrProcessor
+    from ..utils.exr_utils import ExrProcessor, source_signature
 except ImportError as exc:
     raise ImportError("EXR utilities are required but not available. Please ensure utils are properly installed.") from exc
 
@@ -54,16 +54,13 @@ class LoadExr:
     @classmethod
     def IS_CHANGED(cls, image_path, normalize=False, window="display", **kwargs):
         """
-        Smart caching based on file modification time and size.
-        Only reload if file actually changed or parameters changed.
+        Reload only when an input changed, or the file or a cryptomatte manifest sidecar it names
+        (manif_file) changed, appeared or went away; see source_signature.
         """
         try:
             if not os.path.isfile(image_path):
                 return float("NaN")  # File doesn't exist, always try to load
-
-            stat = os.stat(image_path)
-            # Create hash from file path, modification time, size, and the parameters
-            return f"{image_path}_{stat.st_mtime}_{stat.st_size}_{normalize}_{window}"
+            return f"{normalize}_{window}_{source_signature(image_path)}"
         except Exception:
             # If we can't access file info, always try to load
             return float("NaN")

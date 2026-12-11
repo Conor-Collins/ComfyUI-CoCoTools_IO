@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 
 # Import EXR and sequence utilities
 try:
-    from ..utils.exr_utils import ExrProcessor, metadata_json
+    from ..utils.exr_utils import ExrProcessor, file_signature, metadata_json
     from ..utils.exr_sequence import load_exr_sequence
     from ..utils.sequence_utils import SequenceHandler
     from ..utils.debug_utils import debug_log, format_tensor_info
@@ -92,13 +92,8 @@ class LoadExrSequence:
             start_frame, end_frame, frame_step = SequenceHandler.validate_sequence_parameters(
                 start_frame, end_frame, frame_step
             )
-            file_stats = []
-            for path in cls._frame_paths(sequence_path, start_frame, end_frame, frame_step):
-                if os.path.isfile(path):
-                    stat = os.stat(path)
-                    file_stats.append(f"{stat.st_mtime_ns}_{stat.st_size}")
-                else:
-                    file_stats.append("missing")
+            paths = cls._frame_paths(sequence_path, start_frame, end_frame, frame_step)
+            file_stats = [file_signature(path) for path in paths]
             if set(file_stats) == {"missing"}:
                 return float("NaN")  # No files found, always try
 
@@ -142,6 +137,12 @@ class LoadExrSequence:
                 start_frame, end_frame, frame_step
             )
             paths = self._frame_paths(sequence_path, start_frame, end_frame, frame_step)
+            if not any(os.path.isfile(path) for path in paths):  # FileNotFoundError, as Load EXR raises for its file
+                last = f" to {os.path.basename(paths[-1])}" if len(paths) > 1 else ""
+                raise FileNotFoundError(
+                    f"No frame of {sequence_path} exists from frame {start_frame} to {end_frame} (step {frame_step}); "
+                    f"looked for {paths[0]}{last}"
+                )
             debug_log(logger, "debug", f"Loading EXR sequence: {len(paths)} frames",
                      f"Loading EXR sequence: {sequence_path} (start={start_frame}, end={end_frame}, step={frame_step})")
             loaded = load_exr_sequence(paths, normalize, window, missing_frame_fill)

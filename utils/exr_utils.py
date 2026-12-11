@@ -16,6 +16,8 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
+import stat
 from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
@@ -23,7 +25,7 @@ import numpy as np
 import torch
 
 from .debug_utils import debug_log, format_layer_names
-from .exr_crypto import COMPONENTS, Cryptomatte, claimed_channels, find_cryptomattes
+from .exr_crypto import COMPONENTS, Cryptomatte, claimed_channels, find_cryptomattes, manifest_files
 from .exr_layers import ALPHA_CHANNEL_NAMES, RGBA_CHANNELS, group_channels, short_channel_name
 from .preview_utils import generate_preview_for_comfyui
 from .ui_warnings import image_ui
@@ -166,13 +168,42 @@ def load_exr(path, normalize: bool = False, window: str | Window = DEFAULT_WINDO
     )
 
 
+def file_signature(path) -> str:
+    """What changes whenever the file at ``path`` may have changed; ``"missing"`` if it is not a regular file.
+
+    Device, inode, size and the modification and status-change times in
+    nanoseconds: a rewrite in place changes ``st_ctime_ns`` even when it keeps
+    the size and lands in the same modification-time tick (or sets the
+    modification time back), and a file replaced by another has a new inode.
+    """
+    try:
+        info = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    if not stat.S_ISREG(info.st_mode):
+        return "missing"
+    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+
+def source_signature(path) -> str:
+    """``file_signature`` of an EXR file and of every manifest sidecar that loading it reads.
+
+    Reads only the header. A sidecar that does not exist counts too, so that
+    creating it changes the signature. Raises as ``read_parts`` does.
+    """
+    parts = read_parts(path)
+    sidecars = manifest_files([(part.name, part.channel_names, part.attributes) for part in parts], path)
+    return "|".join(f"{source}={file_signature(source)}" for source in (str(path), *sidecars))
+
+
 def _find_cryptomattes(parts: Sequence[Part], path) -> dict[str, Cryptomatte]:
     """The file's cryptomattes, built from half and float channels only.
 
     A cryptomatte tensor is float32, which cannot hold a uint channel's
     values, so a uint channel stays in ``layers``, where it is exact int64.
     Raises ValueError when two types need the same output key (``Id`` and
-    ``Id_layer_group``): one would replace the other.
+    ``Id_layer_group``): one would replace the other. Warns when rank IDs are
+    stored as half float, which the specification does not allow.
     """
     headers = [(part.name, [c.name for c in part.channels if c.type != "uint"], part.attributes) for part in parts]
     found = find_cryptomattes(headers, path)
@@ -191,6 +222,19 @@ def _find_cryptomattes(parts: Sequence[Part], path) -> dict[str, Cryptomatte]:
             uint.append(name)
     if uint:
         logger.warning("%s: cryptomatte channels stored as uint, not float, are left to the layers: %s", path, uint)
+    types = {(part.index, channel.name): channel.type for part in parts for channel in part.channels}
+    for type_name, cryptomatte in found.items():
+        half = [ref[1] for ref in cryptomatte.rank_channels[0::2] if ref is not None and types[ref] == "half"]
+        if half:
+            logger.warning(
+                "%s: cryptomatte %r has rank ID channels stored as half float (%s); the Cryptomatte specification "
+                "requires 32-bit float. Half float cannot hold the IDs, so they were damaged when the file was "
+                "written: its mattes can merge objects or miss them, and IDs may not match the manifest. The "
+                "values are loaded as stored. Render the cryptomatte again with 32-bit float channels.",
+                path,
+                type_name,
+                ", ".join(half),
+            )
     return found
 
 

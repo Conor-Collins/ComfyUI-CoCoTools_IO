@@ -39,6 +39,9 @@ Everything below is importable from ``harness``:
   ``LOSSLESS_COMPRESSIONS`` list what OpenEXR writes.
 - ``assert_bit_exact(actual, expected)`` compares float32 bits and says where
   they differ.
+- ``rewrite_keeping_size_and_mtime(path, data, in_place=True)``
+  (harness/files.py) changes a file but keeps its size and modification time,
+  for testing a loader's ``IS_CHANGED``.
 - The scopes (harness/scopes.py, imported as ``harness.scopes``): ``draw_scope``
   runs js/vectorscope.js or js/histogram.js in Node.js on a node's ``ui`` output
   and returns what it draws. Without Node.js it skips or fails like a missing

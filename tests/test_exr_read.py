@@ -571,23 +571,116 @@ def test_file_cut_inside_its_pixel_data_raises_os_error(tmp_path, exr_read):
         exr_read.read_placed(path)
 
 
-@pytest.mark.parametrize(
-    ("origin", "display_window"),
-    [((0, 0), (0, 0, 128, 96)), ((3, -2), (0, 0, 128, 96)), ((-32, -24), (0, 0, 64, 48))],
-    ids=["data window = display", "placed", "cropped to the display window"],
-)
-def test_read_peak_is_the_output_plus_one_read(tmp_path, exr_read, origin, display_window):
-    """One read_image call covers at most CHANNELS_PER_READ channels, and its buffer is freed before the next.
+class _RecordingInput:
+    """An OpenImageIO ImageInput that records (part, first row, end row, first channel, end channel) of every read.
 
-    Cropping makes each placed plane smaller than its share of the read
-    buffer; that is the case where a buffer kept alive during the next read
-    raises the peak.
+    The rows are None for a read of the whole part.
+    """
+
+    def __init__(self, inp):
+        self._inp = inp
+        self.reads = []
+
+    def __getattr__(self, name):
+        return getattr(self._inp, name)
+
+    def read_image(self, subimage, miplevel, chbegin, chend, *args):
+        self.reads.append((subimage, None, None, chbegin, chend))
+        return self._inp.read_image(subimage, miplevel, chbegin, chend, *args)
+
+    def read_scanlines(self, subimage, miplevel, ybegin, yend, z, chbegin, chend, *args):
+        self.reads.append((subimage, ybegin, yend, chbegin, chend))
+        return self._inp.read_scanlines(subimage, miplevel, ybegin, yend, z, chbegin, chend, *args)
+
+    def read_tiles(self, subimage, miplevel, xbegin, xend, ybegin, yend, zbegin, zend, chbegin, chend, *args):
+        self.reads.append((subimage, ybegin, yend, chbegin, chend))
+        return self._inp.read_tiles(subimage, miplevel, xbegin, xend, ybegin, yend, zbegin, zend, chbegin, chend, *args)
+
+
+def _recorded_reads(exr_read, monkeypatch, read):
+    """``read()``'s result and the reads it made, each band 16 rows (a zip chunk; 16x16 tiles)."""
+    monkeypatch.setattr(exr_read, "READ_BYTES", 1, raising=False)  # not raising: a reader without bands fails below
+    monkeypatch.setattr(exr_read, "SCANLINE_BAND_ROWS", 16, raising=False)
+    opened = []
+    real_open = exr_read._open
+    monkeypatch.setattr(exr_read, "_open", lambda path: opened.append(_RecordingInput(real_open(path))) or opened[-1])
+    result = read()
+    return result, [entry for inp in opened for entry in inp.reads]
+
+
+@pytest.mark.parametrize("tile", [None, (16, 16)], ids=["scan lines", "tiles"])
+@pytest.mark.parametrize("window", ["display", "data+display"])
+def test_each_part_is_read_once_with_all_its_channels(tmp_path, exr_read, monkeypatch, tile, window):
+    """A read decodes the chunks it touches with all the part's channels, however few it asks for (T41: one read
+    per 4 channels made img/exr/multichannel.exr 10 times slower). So each read takes every channel, and every row
+    is read once: bands of whole chunks, top to bottom, from the top of the data window."""
+    names = tuple(f"c{k:02d}" for k in range(10))
+    parts = [
+        ExrPart(pattern_values(10, 100, 40), names, "half", tile=tile, origin=(3, -5), display_window=(0, 0, 40, 90)),
+        ExrPart(pattern_values(2, 90, 40) + 7, ("R", "G"), "float", tile=tile, display_window=(0, 0, 40, 90)),
+    ]
+    path = write_exr(tmp_path / "wide.exr", *parts)
+    placed, reads = _recorded_reads(exr_read, monkeypatch, lambda: exr_read.read_placed(path, window))
+    for index, (top, rows, channels) in enumerate([(-5, 100, 10), (0, 90, 2)]):
+        part_reads = [read[1:] for read in reads if read[0] == index]
+        bands = [(begin, min(begin + 16, top + rows)) for begin in range(top, top + rows, 16)]
+        assert part_reads == [(*band, 0, channels) for band in bands], f"part {index}"
+    frame = (0, -5, 43, 100) if window == "data+display" else (0, 0, 40, 90)
+    for index, part in enumerate(parts):
+        for name, plane in _reference_planes(path, index).items():
+            expected = _by_hand(plane, part.origin, frame)
+            _assert_same(placed.planes[(index, name)], expected, f"part {index} {name}")
+
+
+def _by_hand(plane, origin, frame):
+    """``plane``, its top-left at file pixel ``origin``, as ``frame`` (x, y, width, height) shows it; 0 elsewhere."""
+    (x, y), (fx, fy, fw, fh) = origin, frame
+    rows, columns = np.arange(plane.shape[0]) + y - fy, np.arange(plane.shape[1]) + x - fx  # in the frame
+    inside_rows, inside_columns = (rows >= 0) & (rows < fh), (columns >= 0) & (columns < fw)
+    out = np.zeros((fh, fw), plane.dtype)
+    out[np.ix_(rows[inside_rows], columns[inside_columns])] = plane[np.ix_(inside_rows, inside_columns)]
+    return out
+
+
+def test_part_mixing_kinds_is_read_once_per_run_of_one_kind(tmp_path, exr_read, monkeypatch):
+    """uint channels are read as uint32 and the others as float32: one read per run of neighbouring channels."""
+    values = np.arange(40 * 24 * 5, dtype=np.float64).reshape(40, 24, 5) * 3 + 0.5
+    values[..., 3] = np.arange(40 * 24).reshape(40, 24) * 1003 + 16777217
+    names, types = ("R", "G", "Z", "id", "zz"), ("half", "float", "float", "uint", "half")  # in OpenImageIO's order
+    path = write_exr(tmp_path / "mixed.exr", ExrPart(values, names, types, origin=(0, 2)))
+    (part,) = exr_read.read_parts(path)
+    assert part.channel_names == names
+    planes, reads = _recorded_reads(exr_read, monkeypatch, lambda: exr_read.read_part(path, part))
+    bands = [(2, 18), (18, 34), (34, 42)]
+    assert reads == [(0, *band, *run) for band in bands for run in ((0, 3), (3, 4), (4, 5))]
+    for k, (name, pixel_type) in enumerate(zip(names, types)):
+        stored = values[..., k].astype(np.int64) if pixel_type == "uint" else as_pixel_type(values[..., k], pixel_type)
+        _assert_same(planes[name], stored.astype(np.int64 if pixel_type == "uint" else np.float32), name)
+
+
+@pytest.mark.parametrize(
+    ("origin", "display_window", "tile"),
+    [
+        ((0, 0), (0, 0, 128, 96), None),
+        ((3, -2), (0, 0, 128, 96), None),
+        ((-32, -24), (0, 0, 64, 48), None),
+        ((3, -2), (0, 0, 128, 96), (16, 16)),
+    ],
+    ids=["data window = display", "placed", "cropped to the display window", "tiled"],
+)
+def test_read_peak_is_the_output_plus_one_band(tmp_path, exr_read, monkeypatch, origin, display_window, tile):
+    """Each band's buffer is freed before the next read, so the peak is the output plus one band.
+
+    Cropping makes each placed plane smaller than its share of the band; that
+    is the case where a buffer kept alive during the next read raises the peak.
     """
     height, width, nchannels = 96, 128, 24
     pixels = pattern_values(nchannels, height, width)
     names = tuple(f"c{k:02d}" for k in range(nchannels))
-    part = ExrPart(pixels, names, "float", origin=origin, display_window=display_window)
+    part = ExrPart(pixels, names, "float", tile=tile, origin=origin, display_window=display_window)
     path = write_exr(tmp_path / "wide.exr", part)
+    monkeypatch.setattr(exr_read, "READ_BYTES", 1)  # one chunk row per band: 16 rows of zip, or of 16x16 tiles
+    monkeypatch.setattr(exr_read, "SCANLINE_BAND_ROWS", 16)
     # Measure from here even if tracemalloc is already on (PYTHONTRACEMALLOC, -X tracemalloc),
     # and leave the caller's tracing as it was.
     was_tracing = tracemalloc.is_tracing()
@@ -602,9 +695,28 @@ def test_read_peak_is_the_output_plus_one_read(tmp_path, exr_read, origin, displ
         if not was_tracing:
             tracemalloc.stop()
     output = sum(plane.nbytes for plane in placed.planes.values())
-    one_read = exr_read.CHANNELS_PER_READ * height * width * 4
+    one_band = 16 * width * nchannels * 4
     assert output == nchannels * display_window[2] * display_window[3] * 4
-    assert peak - output <= 1.5 * one_read, f"peak {peak} = output {output} + {peak - output}; one read is {one_read}"
+    assert peak - output <= 1.5 * one_band, f"peak {peak} = output {output} + {peak - output}; one band is {one_band}"
+
+
+def test_damaged_tiled_part_names_the_damage(tmp_path, exr_read):
+    """Reading many channels of a damaged tiled part, OpenImageIO 3.2 says only "Some tiles were missing or
+    corrupted"; the error carries OpenEXR's own account, as a read of one channel gives it."""
+    oiio = import_reference("OpenImageIO")
+    names = tuple(f"c{k:02d}" for k in range(34))
+    path = write_exr(tmp_path / "tiled.exr", ExrPart(pattern_values(34, 96, 64), names, "half", "piz", tile=(16, 16)))
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) // 2])
+    inp = oiio.ImageInput.open(str(path))
+    try:
+        assert inp.read_image(0, 0, 0, 1, oiio.FLOAT) is None
+        damage = inp.geterror()
+    finally:
+        inp.close()
+    with pytest.raises(OSError, match="cannot read part 0") as raised:
+        exr_read.read_placed(path)
+    assert damage and damage in str(raised.value)
 
 
 def test_failed_seek_raises_os_error_naming_the_file(tmp_path, exr_read, monkeypatch):
