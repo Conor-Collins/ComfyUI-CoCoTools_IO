@@ -42,7 +42,8 @@ class LoadExrSequence:
                     "default": 100,
                     "min": 1,
                     "max": 999999,
-                    "tooltip": "Last frame to load, included. Below start_frame, only start_frame is loaded."
+                    "tooltip": "Last frame to load, included when a step lands on it (1 to 10 by 4 loads 1, 5, 9). "
+                               "Below start_frame, only start_frame is loaded."
                 }),
                 "frame_step": ("INT", {
                     "default": 1,
@@ -52,10 +53,11 @@ class LoadExrSequence:
                 }),
                 "normalize": ("BOOLEAN", {
                     "default": False,
-                    "tooltip": "As in Load EXR, for each frame by itself: scale each layer to 0-1 by its own minimum "
-                               "and maximum; an XYZ vector layer may go to -1..1 instead, keeping its sign. Only "
-                               "alpha is clamped. Integer IDs and cryptomattes stay as stored. Off: the values "
-                               "stored in the files."
+                    "tooltip": "As in Load EXR, for each frame by itself: scale to 0-1 by minimum and maximum, a layer's "
+                               "colour or vector channels together and any other channel by itself; a layer with "
+                               "one value everywhere stays as stored. Some XYZ vector layers go to -1..1 instead, "
+                               "keeping their sign. Only alpha is clamped. Integer IDs and cryptomattes stay as "
+                               "stored. Off: the values stored in the files."
                 })
             },
             "optional": {

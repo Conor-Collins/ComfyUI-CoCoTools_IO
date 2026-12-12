@@ -45,8 +45,8 @@ class ImageLoader:
                 }),
                 "normalize": ("BOOLEAN", {
                     "default": False,
-                    "tooltip": "Min-max stretch the image to the 0-1 range and clamp the mask to 0-1; off returns "
-                               "the values stored in the file"
+                    "tooltip": "Min-max stretch the image to the 0-1 range (an image with one value everywhere stays "
+                               "as stored) and clamp the mask to 0-1; off returns the values stored in the file"
                 })
             },
             "hidden": {"node_id": "UNIQUE_ID"}
