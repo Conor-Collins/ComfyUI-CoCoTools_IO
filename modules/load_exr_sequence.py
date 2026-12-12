@@ -29,29 +29,33 @@ class LoadExrSequence:
             "required": {
                 "sequence_path": ("STRING", {
                     "default": "path/to/sequence_####.exr",
-                    "description": "Path with #### pattern for frame numbers (e.g., render_####.exr)"
+                    "tooltip": "Path of the frames with #### where the frame number goes, e.g. render_####.exr. Use "
+                               "2 or more #, in the file name only; their count is the minimum number of digits."
                 }),
                 "start_frame": ("INT", {
                     "default": 1,
                     "min": 0,
                     "max": 999999,
-                    "description": "Starting frame number"
+                    "tooltip": "First frame to load."
                 }),
                 "end_frame": ("INT", {
                     "default": 100,
                     "min": 1,
                     "max": 999999,
-                    "description": "Ending frame number"
+                    "tooltip": "Last frame to load, included. Below start_frame, only start_frame is loaded."
                 }),
                 "frame_step": ("INT", {
                     "default": 1,
                     "min": 1,
                     "max": 100,
-                    "description": "Step between frames"
+                    "tooltip": "Step between frames"
                 }),
                 "normalize": ("BOOLEAN", {
                     "default": False,
-                    "description": "Normalize image values to the 0-1 range"
+                    "tooltip": "As in Load EXR, for each frame by itself: scale each layer to 0-1 by its own minimum "
+                               "and maximum; an XYZ vector layer may go to -1..1 instead, keeping its sign. Only "
+                               "alpha is clamped. Integer IDs and cryptomattes stay as stored. Off: the values "
+                               "stored in the files."
                 })
             },
             "optional": {

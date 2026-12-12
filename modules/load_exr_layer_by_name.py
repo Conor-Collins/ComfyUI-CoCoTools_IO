@@ -122,7 +122,7 @@ class LoadExrLayerByName:
                 "layer_name": ("STRING", {
                     "default": "none",
                     "multiline": False,
-                    "description": "Name of the layer to extract from the EXR, '<layer>_alpha' for its alpha, or '<layer>.<channel>' for one channel (needs metadata). Load EXR's 'layer names' output lists the layers."
+                    "tooltip": "Name of the layer to extract from the EXR, '<layer>_alpha' for its alpha, or '<layer>.<channel>' for one channel (needs metadata). Load EXR's 'layer names' output lists the layers."
                 })
             },
             "optional": {
@@ -298,26 +298,27 @@ class CryptomatteLayer(LoadExrLayerByName):
                 "layer_name": ("STRING", {
                     "default": "none",
                     "multiline": False,
-                    "description": "Name of the cryptomatte layer to extract. The names are in the loader's 'layer names' output, after 'crypto:'."
+                    "tooltip": "Name of the cryptomatte layer to extract. The names are in the loader's 'layer names' output, after 'crypto:'."
                 })
             },
             "optional": {
                 "preview_image": ("IMAGE", {
-                    "description": "Connect the beauty/rendered image here to enable click-to-matte selection."
+                    "tooltip": "Connect the beauty/rendered image here to enable click-to-matte selection. It must "
+                               "be the same size as the cryptomatte, or a click selects another pixel."
                 }),
                 "x_coord": ("INT", {
                     "default": -1,
                     "min": -1,
                     "max": 16384,
                     "step": 1,
-                    "description": "X pixel coordinate for click-to-matte selection. Set to -1 to disable."
+                    "tooltip": "X pixel coordinate for click-to-matte selection. Set to -1 to disable."
                 }),
                 "y_coord": ("INT", {
                     "default": -1,
                     "min": -1,
                     "max": 16384,
                     "step": 1,
-                    "description": "Y pixel coordinate for click-to-matte selection. Set to -1 to disable."
+                    "tooltip": "Y pixel coordinate for click-to-matte selection. Set to -1 to disable."
                 }),
                 "metadata": ("STRING", {
                     "forceInput": True,

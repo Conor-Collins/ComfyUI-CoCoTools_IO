@@ -23,11 +23,13 @@ class LoadExr:
             "required": {
                 "image_path": ("STRING", {
                     "default": "path/to/image.exr",
-                    "description": "Full path to the EXR file"
+                    "tooltip": "Full path to the EXR file"
                 }),
                 "normalize": ("BOOLEAN", {
                     "default": False,
-                    "description": "Normalize image values to the 0-1 range"
+                    "tooltip": "Scale each layer to 0-1 by its own minimum and maximum; an XYZ vector layer may go "
+                               "to -1..1 instead, keeping its sign. Only alpha is clamped. Integer IDs and "
+                               "cryptomattes stay as stored. Off: the values stored in the file."
                 })
             },
             "optional": {

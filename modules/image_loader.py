@@ -41,11 +41,12 @@ class ImageLoader:
             "required": {
                 "image_path": ("STRING", {
                     "default": "path/to/image.png",
-                    "description": "Full path to the image file"
+                    "tooltip": "Full path to the image file"
                 }),
                 "normalize": ("BOOLEAN", {
                     "default": False,
-                    "description": "Min-max stretch the image to the 0-1 range; off returns the values stored in the file"
+                    "tooltip": "Min-max stretch the image to the 0-1 range and clamp the mask to 0-1; off returns "
+                               "the values stored in the file"
                 })
             },
             "hidden": {"node_id": "UNIQUE_ID"}

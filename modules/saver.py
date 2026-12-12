@@ -78,19 +78,22 @@ class SaverNode:
                 "filename": ("STRING", {"default": "ComfyUI"}),
                 "save_mode": (["single", "sequence"], {
                     "default": "single",
-                    "description": "Save mode: single files or sequence pattern",
+                    "tooltip": "single: one file per image, with _0, _1, ... for a batch. sequence: files numbered "
+                               "by frame, at the #### in filename or else as _0001. A filename with ## or more is "
+                               "always saved as a sequence.",
                 }),
                 "use_versioning": ("BOOLEAN", {
                     "default": False,
-                    "description": "Enable version numbering",
+                    "tooltip": "Add _v001 to the file name. The number does not go up: a name already in use gets a "
+                               "counter instead.",
                 }),
                 "file_type": (["exr", "png", "jpg", "webp", "tiff"], {"default": "png", "formats": format_widgets}),
             },
             "optional": {
-                "start_frame": ("INT", {"default": 1, "min": 0, "description": "Starting frame number for sequence mode"}),
-                "frame_step": ("INT", {"default": 1, "min": 1, "description": "Frame number increment for sequence mode"}),
-                "source_path": ("STRING", {"default": "", "description": "Input image path for %filename% token"}),
-                "layer_name": ("STRING", {"default": "", "description": "Layer name for %layer% token"}),
+                "start_frame": ("INT", {"default": 1, "min": 0, "tooltip": "Starting frame number for sequence mode"}),
+                "frame_step": ("INT", {"default": 1, "min": 1, "tooltip": "Frame number increment for sequence mode"}),
+                "source_path": ("STRING", {"default": "", "tooltip": "Input image path for %filename% token"}),
+                "layer_name": ("STRING", {"default": "", "tooltip": "Layer name for %layer% token"}),
             },
             "hidden": {
                 "prompt": "PROMPT",

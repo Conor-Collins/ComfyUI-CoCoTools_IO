@@ -37,14 +37,14 @@ class ZNormalizeNode:
                     "min": -10000.0,
                     "max": 10000.0,
                     "step": 0.01,
-                    "description": "Minimum depth value for normalization"
+                    "tooltip": "Depth that becomes 0. Smaller values are clamped to 0."
                 }),
                 "max_depth": ("FLOAT", {
                     "default": 1.0,
                     "min": -10000.0,
                     "max": 10000.0,
                     "step": 0.01,
-                    "description": "Maximum depth value for normalization"
+                    "tooltip": "Depth that becomes 1. Larger values are clamped to 1. Must be greater than min_depth."
                 }),
             }
         }
